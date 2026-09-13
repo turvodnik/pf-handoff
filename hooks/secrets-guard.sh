@@ -91,7 +91,8 @@ ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # `.` and `-` belong in the tag class: `<<'END-OF-FILE'` is a legal heredoc.
 # Digits still cannot start a tag, so `$(( a << 2 ))` is untouched.
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_.-]*)\1")
-REDIRECT = re.compile(r"^[0-9]*(<<-?|<|>>|>|&>>|&>)$")
+REDIRECT = re.compile(r"^[0-9]*(<<-?|<|>>|>|&>>|&>|>&|<&)(-|[0-9]+)?$")
+REDIRECT_SELF = re.compile(r"^[0-9]*(>&|<&)(-|[0-9]+)$")   # `2>&1`: target embedded
 WRITE_REDIRECT = re.compile(r"^[0-9]*(>>|>|&>>|&>)$")
 MAX_DEPTH = 6
 
@@ -261,11 +262,21 @@ def split_segments(text):
             i += 1
             continue
         if ch in "<>":
-            flush_token()
+            # An all-digit word glued to the operator is the fd prefix
+            # (`2>&1`, `2>/dev/null`), not an argument of the command.
             run = ""
+            if buf and buf.isdigit():
+                run, buf = buf, ""
+            flush_token()
             while i < n and text[i] in "<>":
                 run += text[i]
                 i += 1
+            if i < n and text[i] == "&":            # `>&1`, `<&0`, `>&-`
+                run += "&"
+                i += 1
+                while i < n and (text[i].isdigit() or text[i] == "-"):
+                    run += text[i]
+                    i += 1
             cur.append(run)
             continue
         two = text[i:i + 2]
@@ -315,7 +326,7 @@ def without_redirects(args):
             skip = False
             continue
         if REDIRECT.match(tok):
-            skip = True
+            skip = not REDIRECT_SELF.match(tok)   # `2>&1` carries its own target
             continue
         out.append(tok)
     return out
@@ -333,7 +344,9 @@ def operands(args, keep_read_targets=False):
             skip = False
             continue
         if REDIRECT.match(tok):
-            skip = not (keep_read_targets and not WRITE_REDIRECT.match(tok))
+            # `2>&1` carries its own target: the next token is a real operand.
+            skip = (not REDIRECT_SELF.match(tok)
+                    and not (keep_read_targets and not WRITE_REDIRECT.match(tok)))
             continue
         if tok.startswith("-"):
             continue
