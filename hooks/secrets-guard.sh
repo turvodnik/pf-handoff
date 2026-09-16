@@ -49,7 +49,7 @@ PF_SG_DIR="$(dirname "$PF_SG_SELF")"
 # as stdin and the target hook would never see the event JSON.
 pf_sg_redirect() {
   for pf_sg_target in "$@"; do
-    if [ -f "$pf_sg_target" ] && [ -r "$pf_sg_target" ] && ! [ "$pf_sg_target" -ef "$PF_SG_SELF" ]; then
+    if [ -s "$pf_sg_target" ] && [ -r "$pf_sg_target" ] && ! [ "$pf_sg_target" -ef "$PF_SG_SELF" ]; then
       exec bash "$pf_sg_target"
     fi
   done
