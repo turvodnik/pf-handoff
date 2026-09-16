@@ -29,7 +29,40 @@
 # Comments in English (this file is copied into the public pf-handoff
 # distribution, §2); the reason shown to the agent stays Russian, like the
 # THRESH_* strings of context-guard.sh next door.
+# ---------------------------------------------------------------------------
+# MOVED TO pf-guard (T-115). The canonical hook is now
+# `pf-guard/hooks/secrets-guard.sh` (github.com/turvodnik/pf-guard); the body
+# below is kept as a FALLBACK so that a machine without pf-guard loses nothing.
+# Resolution order: PF_GUARD_HOME, when set, is the ONLY place looked at (so a
+# test can prove the fallback with PF_GUARD_HOME=/nonexistent); otherwise the
+# two layouts this file ships in are tried — `<root>/context-hooks/` next to
+# `<root>/repos/pf-guard` (the origin workshop) and `repos/pf-handoff/hooks/`
+# next to `repos/pf-guard/hooks/` (the distribution clone). The target must be
+# a different, readable file (`-ef` guards against exec'ing ourselves). Until
+# the next pf-handoff release registers nothing here, both copies stay
+# byte-identical (sync-from-tools.sh copies this file verbatim).
 set -u
+PF_SG_SELF="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd -P)/$(basename "${BASH_SOURCE[0]:-$0}")"
+PF_SG_DIR="$(dirname "$PF_SG_SELF")"
+# A plain loop over positional arguments (paths may contain spaces): no heredoc
+# here on purpose — `exec` inside a `while … done <<EOF` inherits the heredoc
+# as stdin and the target hook would never see the event JSON.
+pf_sg_redirect() {
+  for pf_sg_target in "$@"; do
+    if [ -f "$pf_sg_target" ] && [ -r "$pf_sg_target" ] && ! [ "$pf_sg_target" -ef "$PF_SG_SELF" ]; then
+      exec bash "$pf_sg_target"
+    fi
+  done
+}
+if [ -n "${PF_GUARD_HOME:-}" ]; then
+  pf_sg_redirect "$PF_GUARD_HOME/hooks/secrets-guard.sh"
+else
+  pf_sg_redirect "$PF_SG_DIR/../repos/pf-guard/hooks/secrets-guard.sh" \
+                 "$PF_SG_DIR/../../pf-guard/hooks/secrets-guard.sh"
+fi
+unset -f pf_sg_redirect
+unset PF_SG_SELF PF_SG_DIR pf_sg_target
+# --- fallback: the original hook body, unchanged ---------------------------
 
 # Fail-open note: JSON with `systemMessage` on stdout is the documented visible
 # channel for a hook that exits 0; stderr is kept for a human reading a log.
