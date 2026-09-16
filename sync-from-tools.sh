@@ -38,6 +38,24 @@ mkdir -p "$HERE/tests"
     if [ "$line" = "$OLD_HOOKS_LINE" ]; then printf '%s\n' "$NEW_HOOKS_LINE"; else printf '%s\n' "$line"; fi
   done < "$TP_SRC"
 } > "$TP_DST"
+
+# tests/guard-cases.sh + tests/fixtures/ (T-111, 2026-09-16): the second canon
+# test file, same HOOKS_DIR adaptation as threshold-parity.sh above; fixtures
+# are copied verbatim (they hold only usage/percent fields, no project text).
+GC_SRC="$TOOLS/context-hooks/tests/guard-cases.sh"
+GC_DST="$HERE/tests/guard-cases.sh"
+[ -f "$GC_SRC" ] || { echo "ОШИБКА: не найден $GC_SRC" >&2; exit 2; }
+[ "$(grep -cxF "$OLD_HOOKS_LINE" "$GC_SRC")" = 1 ] || {
+  echo "ОШИБКА: канон изменил строку HOOKS_DIR в context-hooks/tests/guard-cases.sh — обнови адаптацию в sync-from-tools.sh руками." >&2
+  exit 3
+}
+{
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = "$OLD_HOOKS_LINE" ]; then printf '%s\n' "$NEW_HOOKS_LINE"; else printf '%s\n' "$line"; fi
+  done < "$GC_SRC"
+} > "$GC_DST"
+mkdir -p "$HERE/tests/fixtures"
+rsync -a --delete "$TOOLS/context-hooks/tests/fixtures/" "$HERE/tests/fixtures/"
 chmod +x "$TP_DST"
 # Fail closed on the result too: must differ from canon by exactly that one
 # line — anything else means canon changed shape and the adaptation needs a

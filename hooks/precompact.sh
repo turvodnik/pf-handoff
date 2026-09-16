@@ -108,8 +108,45 @@ EOF
     printf '%s %s %s %s SKIPPED-subagent (no snapshot by design)\n' "$ts" "${session_id:-?}" "${trigger:-?}" "${cwd_in:-?}" >> "$log_dir/compacts.log"
     return 0
   fi
-  printf '%s %s %s %s OK %s\n' "$ts" "${session_id:-?}" "${trigger:-?}" "${cwd_in:-?}" "$snap" >> "$log_dir/compacts.log"
+  printf '%s %s %s %s OK %s guard announced t2: %s\n' "$ts" "${session_id:-?}" "${trigger:-?}" "${cwd_in:-?}" "$snap" "$(guard_t2_status "$log_dir/${session_id:-?}.json" "${cwd_in:-}" "$has_jq")" >> "$log_dir/compacts.log"
   return 0
+}
+
+# guard_t2_status STATE_FILE PROJECT_DIR HAS_JQ — "yes (announced=N)" /
+# "no (announced=N)" / "unknown": did context-guard.sh announce the t2
+# threshold (and take its snapshot) before this compaction? Measured for the
+# retro (T-111): a compaction whose t2 was never announced means the guard's
+# reading and the harness's disagreed (e.g. the advisor usage spike). t2 is
+# the project's `.agents/context-budget.json` second threshold when the file
+# is valid (same rule as the guard: three integers 1–99 ascending), else 80.
+guard_t2_status() {
+  local state_file="$1" proj="$2" has_jq="$3" ann t2=80 trow="" c1 c2 c3
+  [ -f "$state_file" ] && [ -r "$state_file" ] || { printf 'unknown'; return 0; }
+  ann=$(grep -oE '"announced":[[:space:]]*[0-9]+' "$state_file" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+  [ -z "${ann:-}" ] && ann=0
+  if [ -n "$proj" ] && [ -r "$proj/.agents/context-budget.json" ]; then
+    if [ "$has_jq" = 1 ]; then
+      trow=$(jq -r 'if (.thresholds|type)=="array" and (.thresholds|length)==3 then (.thresholds|map(tostring)|join("\t")) else "" end' "$proj/.agents/context-budget.json" 2>/dev/null)
+    else
+      trow=$(python3 -c '
+import json, sys
+try:
+    t = json.load(open(sys.argv[1], encoding="utf-8-sig")).get("thresholds")
+    assert isinstance(t, list) and len(t) == 3
+    print("\t".join(str(x) for x in t))
+except Exception:
+    print("")
+' "$proj/.agents/context-budget.json" 2>/dev/null)
+    fi
+    if [ -n "$trow" ]; then
+      IFS=$'\t' read -r c1 c2 c3 <<< "$trow"
+      case "$c1$c2$c3" in
+        *[!0-9]*|'') : ;;
+        *) if [ "$c1" -ge 1 ] 2>/dev/null && [ "$c1" -lt "$c2" ] 2>/dev/null && [ "$c2" -lt "$c3" ] 2>/dev/null && [ "$c3" -le 99 ] 2>/dev/null; then t2="$c2"; fi ;;
+      esac
+    fi
+  fi
+  if [ "$ann" -ge "$t2" ] 2>/dev/null; then printf 'yes (announced=%s)' "$ann"; else printf 'no (announced=%s)' "$ann"; fi
 }
 
 # stderr намеренно НЕ глушим: на пути блокировки это единственный канал, по

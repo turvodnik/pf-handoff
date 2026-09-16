@@ -109,13 +109,15 @@ sl_zone() {
 # ever renders two boundaries (z1/z2), so its red covers guard's t2 *and* t3
 # (see the statusline.sh comment on why it deliberately ignores the third
 # threshold). THRESH_Z1 -> "yellow"; no directive -> "green".
+# Optional 4th/5th args seed the token count and window (T-111 budget cases
+# need the SAME tokens `--preview` hardcodes: 410000 of 1M).
 guard_zone() {
-  local proj="$1" home="$2" pct="$3" sid out now
+  local proj="$1" home="$2" pct="$3" tokens="${4:-82000}" window="${5:-200000}" sid out now
   sid="parity-$$-$RANDOM"
   mkdir -p "$home/.claude/context-state"
   now=$(date +%s)
-  printf '{"pct": %s, "window": 200000, "input_tokens": 82000, "updated": %s, "announced": 0}' \
-    "$pct" "$now" > "$home/.claude/context-state/$sid.json"
+  printf '{"pct": %s, "window": %s, "input_tokens": %s, "updated": %s, "announced": 0}' \
+    "$pct" "$window" "$tokens" "$now" > "$home/.claude/context-state/$sid.json"
   out=$(printf '{"session_id":"%s","hook_event_name":"UserPromptSubmit","transcript_path":"/nonexistent.jsonl","cwd":"%s"}' "$sid" "$proj" \
     | HOME="$home" CLAUDE_SETTINGS_PATH=/nonexistent-thr-parity-settings.json "$BASH_BIN" "$GUARD" 2>/dev/null)
   if printf '%s' "$out" | grep -q 'немедленно полный'; then echo red
@@ -126,7 +128,7 @@ guard_zone() {
 }
 
 run_case() {
-  local name="$1" cfg="$2" expect="$3" proj home sl gd
+  local name="$1" cfg="$2" expect="$3" tokens="${4:-82000}" window="${5:-200000}" proj home sl gd
   proj=$(mktempdir)
   if [ -n "$cfg" ]; then
     mkdir -p "$proj/.agents"
@@ -134,7 +136,7 @@ run_case() {
   fi
   home=$(mktempdir)
   sl=$(sl_zone "$proj")
-  gd=$(guard_zone "$proj" "$home" 41)
+  gd=$(guard_zone "$proj" "$home" 41 "$tokens" "$window")
   if [ "$sl" = "$expect" ] && [ "$gd" = "$expect" ]; then
     pass "$name -> statusline=$sl guard=$gd"
   else
@@ -179,6 +181,23 @@ group "Parity at pct=41: UTF-8 BOM in the config file (I-011, encoding robustnes
 # spirit; kept separate because it is testing encoding, not threshold values.
 run_case "UTF-8 BOM ahead of valid config, 41 is yellow [40,60,80]" \
   $'\xEF\xBB\xBF{"thresholds":[40,60,80]}' yellow
+
+# ===========================================================================
+group "T-111 budget_tokens: both sides take the percent from the budget, not the window"
+# ===========================================================================
+# `--preview` hardcodes 410 000 tokens of a 1M window (41 %); the guard is
+# seeded with the same tokens so the only lever is `budget_tokens`. The
+# harness-reported pct (41) stays in the state on purpose: a side that still
+# reads it instead of recomputing from tokens lands in the wrong zone.
+run_case "budget 500000 -> 82% (red on both sides at defaults)"        '{"budget_tokens":500000}' red    410000 1000000
+run_case "budget 700000 -> 58% (green at defaults)"                    '{"budget_tokens":700000}' green  410000 1000000
+run_case "budget 700000 + [40,60,80] -> 58% is yellow"                 '{"thresholds":[40,60,80],"budget_tokens":700000}' yellow 410000 1000000
+run_case "budget as digit-string \"500000\" -> accepted, red"          '{"budget_tokens":"500000"}' red 410000 1000000
+run_case "budget \"500k\" (suffix) -> rejected, window mode, green"    '{"budget_tokens":"500k"}' green 410000 1000000
+run_case "budget 0 -> rejected, window mode, green"                    '{"budget_tokens":0}' green 410000 1000000
+# A non-integral float: jq 1.6 would print 500000.0 as "500000" (accepted),
+# 1.7 keeps the literal — so the case uses a fraction both versions reject.
+run_case "budget 400000.5 (float) -> rejected, window mode, green"     '{"budget_tokens":400000.5}' green 410000 1000000
 
 # ===========================================================================
 group "F-20: env -u HOME — both hooks stay rc=0 and chain through the TMPDIR fallback"

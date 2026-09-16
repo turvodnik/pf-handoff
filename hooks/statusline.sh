@@ -33,6 +33,12 @@ fmt_reset() {
   else printf '%dm' "$m"; fi
 }
 
+# sl_int_or_null VALUE — integer part of a number ("72.5" -> 72), else "null".
+sl_int_or_null() {
+  local raw="${1%%.*}"
+  case "$raw" in ''|*[!0-9]*) printf 'null' ;; *) printf '%s' "$raw" ;; esac
+}
+
 run() {
   local input
   input=$(cat)
@@ -169,7 +175,7 @@ print("\x1f".join(re.sub(r"[\x00-\x1f\x7f]", " ", x) for x in row))' "$cfg_file"
   local SEP="${C_DIM}${cfg_sep}${C_RST}"
 
   # Числа контекста (валидность pct/window уже проверена выше; null → сегмент пуст)
-  local ctx_ok=1 pct_int=0 tokens_int=0 tokens_k=0 win_label="" filled=0 bar="" zone=""
+  local ctx_ok=1 pct_int=0 tokens_int=0 tokens_k=0 win_label="" filled=0 bar="" zone="" budget=""
   if [ "${pct_raw:-null}" = "null" ] || [ "${window_raw:-null}" = "null" ]; then
     ctx_ok=0
   else
@@ -217,6 +223,30 @@ except Exception:
             ;;
         esac
       fi
+    fi
+    # Budget mode (T-111): `budget_tokens` in the same file — a positive integer
+    # (digits only). If set, the percent and the bar are taken from the budget
+    # and the label reads "300k/400k (бюджет)". Validation is identical to
+    # context-guard.sh: anything else -> silently window mode.
+    budget=""
+    if [ -n "${cwd_in:-}" ] && [ -f "$cwd_in/.agents/context-budget.json" ] && [ -r "$cwd_in/.agents/context-budget.json" ]; then
+      local brow=""
+      if [ "$has_jq" = 1 ]; then
+        brow=$(jq -r 'if has("budget_tokens") and (.budget_tokens|type) != "null" then (.budget_tokens|tostring) else "" end' "$cwd_in/.agents/context-budget.json" 2>/dev/null)
+      else
+        brow=$(python3 -c '
+import json, sys
+try:
+    b = json.load(open(sys.argv[1], encoding="utf-8-sig")).get("budget_tokens")
+    print("" if b is None or isinstance(b, bool) else str(b))
+except Exception:
+    print("")' "$cwd_in/.agents/context-budget.json" 2>/dev/null)
+      fi
+      case "$brow" in ''|*[!0-9]*) : ;; *) [ "$brow" -ge 1 ] 2>/dev/null && budget="$brow" ;; esac
+    fi
+    if [ -n "$budget" ]; then
+      pct_int=$(( tokens_int * 100 / budget ))
+      win_label=$(awk -v w="$budget" 'BEGIN{ if (w>=1000000) printf "%.1fM", w/1000000; else printf "%dk", int(w/1000) }')" (бюджет)"
     fi
     filled=$(( pct_int * cfg_bw / 100 )); [ "$filled" -gt "$cfg_bw" ] && filled="$cfg_bw"; [ "$filled" -lt 0 ] && filled=0
     bar=$(PF_BF="$cfg_bf" PF_BE="$cfg_be" awk -v f="$filled" -v w="$cfg_bw" 'BEGIN{bf=ENVIRON["PF_BF"]; be=ENVIRON["PF_BE"]; for(i=1;i<=w;i++) printf "%s", (i<=f ? bf : be)}')
@@ -316,22 +346,39 @@ except Exception:
   if [ -f "$state_dir/$session_id.json" ] && [ ! -r "$state_dir/$session_id.json" ]; then
     return 0
   fi
-  local prev_announced
+  local prev_announced prev_limits
   prev_announced=$(grep -oE '"announced":[[:space:]]*[0-9]+' "$state_dir/$session_id.json" 2>/dev/null | grep -oE '[0-9]+' | head -1)
   [ -z "${prev_announced:-}" ] && prev_announced=0
+  # Same for announced_limits (T-111, "five=<n>;seven=<n>") — the guard's
+  # once-per-step bookkeeping for the 5h/7d limits.
+  prev_limits=$(grep -oE '"announced_limits":[[:space:]]*"five=[0-9]+;seven=[0-9]+"' "$state_dir/$session_id.json" 2>/dev/null | head -1 | sed -E 's/^"announced_limits":[[:space:]]*"//; s/"$//')
+  [ -z "${prev_limits:-}" ] && prev_limits="five=0;seven=0"
+
+  # Rate limits (T-111): stored for context-guard.sh, which announces them.
+  # Integer part or null — a float "12.5" is fine for display but the guard
+  # compares with `-ge`; anything non-numeric -> null.
+  local f_pct f_reset s_pct s_reset
+  f_pct=$(sl_int_or_null "${five_pct:-null}"); f_reset=$(sl_int_or_null "${five_reset:-null}")
+  s_pct=$(sl_int_or_null "${seven_pct:-null}"); s_reset=$(sl_int_or_null "${seven_reset:-null}")
 
   if [ "$has_jq" = 1 ]; then
     jq -n --argjson pct "$pct_int" --argjson window "$window_raw" \
           --argjson input_tokens "$tokens_int" --argjson updated "$now" \
           --argjson announced "$prev_announced" \
-      '{pct: $pct, window: $window, input_tokens: $input_tokens, updated: $updated, announced: $announced}' \
+          --argjson five_pct "$f_pct" --argjson five_reset "$f_reset" \
+          --argjson seven_pct "$s_pct" --argjson seven_reset "$s_reset" \
+          --arg announced_limits "$prev_limits" \
+      '{pct: $pct, window: $window, input_tokens: $input_tokens, updated: $updated, announced: $announced, five_pct: $five_pct, five_reset: $five_reset, seven_pct: $seven_pct, seven_reset: $seven_reset, announced_limits: $announced_limits}' \
       > "$tmp" 2>/dev/null
   else
     python3 -c '
 import json, sys
-pct, window, tok, upd, ann = sys.argv[1:6]
-print(json.dumps({"pct": int(pct), "window": int(window), "input_tokens": int(tok), "updated": int(upd), "announced": int(ann)}))
-' "$pct_int" "$window_raw" "$tokens_int" "$now" "$prev_announced" > "$tmp" 2>/dev/null
+pct, window, tok, upd, ann, fp, fr, sp, sr, al = sys.argv[1:11]
+def n(v):
+    return None if v == "null" else int(v)
+print(json.dumps({"pct": int(pct), "window": int(window), "input_tokens": int(tok), "updated": int(upd), "announced": int(ann),
+                  "five_pct": n(fp), "five_reset": n(fr), "seven_pct": n(sp), "seven_reset": n(sr), "announced_limits": al}))
+' "$pct_int" "$window_raw" "$tokens_int" "$now" "$prev_announced" "$f_pct" "$f_reset" "$s_pct" "$s_reset" "$prev_limits" > "$tmp" 2>/dev/null
   fi
 
   if [ -s "$tmp" ]; then
