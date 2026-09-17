@@ -408,6 +408,36 @@ else
 fi
 
 # ===========================================================================
+group "sessionstart.sh warns when cwd is not a project (Р14/I-077)"
+# ===========================================================================
+# A session started from a stray or empty folder used to work in total
+# silence: no AGENTS.md, no .agents/ -> nothing tells the agent that
+# checkpoints and claims are about to land in the global ~/.claude folders
+# instead of the project. Inside a live Claude Code session CLAUDE_PROJECT_DIR
+# is set and the payload's cwd is ignored, so every probe here must run with
+# `env -u CLAUDE_PROJECT_DIR` — same pattern the HOME probes above use for HOME.
+ss_bare="$(mktempdir)"
+ss_bare_payload="$(printf '{"source":"startup","cwd":"%s","session_id":"t132-ss"}' "$ss_bare")"
+out=$(printf '%s' "$ss_bare_payload" | env -u CLAUDE_PROJECT_DIR "$BASH_BIN" "$HOOKS_DIR/sessionstart.sh" 2>&1)
+rc=$?
+if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'cwd не проект'; then
+  pass "sessionstart.sh (empty cwd, no AGENTS.md/.agents) -> warns 'cwd не проект'"
+else
+  fail "sessionstart.sh (empty cwd) -> rc=$rc, no warning in output" "$out"
+fi
+
+ss_named="$(mktempdir)"
+: > "$ss_named/AGENTS.md"
+ss_named_payload="$(printf '{"source":"startup","cwd":"%s","session_id":"t132-ss2"}' "$ss_named")"
+out=$(printf '%s' "$ss_named_payload" | env -u CLAUDE_PROJECT_DIR "$BASH_BIN" "$HOOKS_DIR/sessionstart.sh" 2>&1)
+rc=$?
+if [ "$rc" = 0 ] && ! printf '%s' "$out" | grep -q 'cwd не проект'; then
+  pass "sessionstart.sh (cwd has AGENTS.md, negative control) -> no warning"
+else
+  fail "sessionstart.sh (cwd has AGENTS.md) -> rc=$rc, unexpected warning" "$out"
+fi
+
+# ===========================================================================
 group "hooks run the way install.sh actually registers them (POSIX /bin/sh, i.e. dash on Debian/Ubuntu)"
 # ===========================================================================
 # The blind spot this group exists to close (found by the independent QA of

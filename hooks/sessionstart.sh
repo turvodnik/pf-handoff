@@ -10,6 +10,22 @@ set -u
 # без PF_EFFECTIVE_HOME.
 PF_EFFECTIVE_HOME="${HOME:-${TMPDIR:-/tmp}}"
 
+# Единственная точка вывода additionalContext (переиспользуется всеми путями
+# выхода run(), включая «cwd не проект» до появления HANDOFF-контекста).
+# Локальные переменные вызывающей run() (has_jq) видны здесь по динамической
+# области видимости bash — emit_ctx вызывается только из run().
+emit_ctx() {
+  local ctx="$1"
+  if [ "$has_jq" = 1 ]; then
+    jq -n --arg ctx "$ctx" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
+  else
+    SS_MSG="$ctx" python3 -c '
+import json, os
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": os.environ["SS_MSG"]}}))
+'
+  fi
+}
+
 run() {
   local input
   input=$(cat)
@@ -50,11 +66,23 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
     trigger=$(tail -n 50 "$PF_EFFECTIVE_HOME/.claude/context-state/compacts.log" 2>/dev/null | awk -v s="$sid" '$2==s {t=$3} END {print t}')
   fi
 
-  local project_dir handoff_dir
+  local project_dir handoff_dir warn
   project_dir="${CLAUDE_PROJECT_DIR:-$cwd_in}"
   [ -z "$project_dir" ] && return 0
+
+  # Р14/I-077: сессия из чужой/пустой папки работает молча — снимки и заявки
+  # уходят в глобальные папки (~/.claude/context-state/handoff/), а не в
+  # проект. Признак «не проект» — нет ни AGENTS.md, ни .agents/.
+  warn=""
+  if [ ! -f "$project_dir/AGENTS.md" ] && [ ! -d "$project_dir/.agents" ]; then
+    warn="⚠ cwd не проект: ${project_dir} — снимки и заявки уйдут в глобальные папки"
+  fi
+
   handoff_dir="$project_dir/.agents/runtime/handoff"
-  [ -d "$handoff_dir" ] || return 0
+  if [ ! -d "$handoff_dir" ]; then
+    [ -n "$warn" ] && emit_ctx "$warn"
+    return 0
+  fi
 
   local now cutoff
   now=$(date +%s)
@@ -86,7 +114,10 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
 "
     fi
   done
-  [ -z "$listing" ] && return 0
+  if [ -z "$listing" ]; then
+    [ -n "$warn" ] && emit_ctx "$warn"
+    return 0
+  fi
 
   local top context_lines line task_field extra hours
   top=$(printf '%s' "$listing" | sort -rn | head -n 3)
@@ -108,7 +139,17 @@ $line"
     fi
   done <<< "$top"
 
-  [ -z "$context_lines" ] && return 0
+  if [ -z "$context_lines" ]; then
+    [ -n "$warn" ] && emit_ctx "$warn"
+    return 0
+  fi
+
+  # Строка «cwd не проект» — впереди остального контекста, ДО ветки compact
+  # (та ветка ниже в manual-случае заменяет context_lines целиком).
+  if [ -n "$warn" ]; then
+    context_lines="$warn
+$context_lines"
+  fi
 
   # После компакта поведение зависит от того, кто его сделал.
   # Автокомпакт: свежайшие изменения живут только в сводке компактора —
@@ -126,14 +167,7 @@ $line"
     fi
   fi
 
-  if [ "$has_jq" = 1 ]; then
-    jq -n --arg ctx "$context_lines" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
-  else
-    SS_MSG="$context_lines" python3 -c '
-import json, os
-print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": os.environ["SS_MSG"]}}))
-'
-  fi
+  emit_ctx "$context_lines"
   return 0
 }
 
