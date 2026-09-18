@@ -76,9 +76,13 @@
 #   необязательного маркера списка `- `), у которой ≥5 полей через ` · ` и
 #   пятое поле — `истекает YYYY-MM-DD HH:MM`; строка с полем `СНЯТО`/`СНЯТА`
 #   дальше по строке уже снята руками — её свип не трогает (перенести её как
-#   «протухла» было бы ложью). Свип-отчёт в событийный лог НЕ пишет: свип —
-#   не проверка заявки, а `hygiene-sweep.sh` считает каждую строку лога
-#   проверкой; `--yes` (мутация файла) записывается одной строкой `СВИП`.
+#   «протухла» было бы ложью; в отчёте они считаются отдельной строкой
+#   «снятых руками и истёкших: K»). Шапка файла (до первого `## `) не
+#   сканируется: там проза с примерами формата. УСПЕШНЫЙ свип-отчёт в
+#   событийный лог НЕ пишет: свип — не проверка заявки, а `hygiene-sweep.sh`
+#   считает каждую строку лога проверкой; `--yes` (мутация файла) пишет одну
+#   строку `СВИП`, ошибка аргументов/переноса — `ВНИМАНИЕ` через finish(),
+#   как у любой проверки (громко, не молча).
 
 set -uo pipefail
 
@@ -158,15 +162,19 @@ if sweep and raw_scope:
     warn.append("ВНИМАНИЕ, --sweep не принимает область («%s»): свип смотрит весь "
                 "файл, проверка области — отдельный вызов" % raw_scope)
 
-my_sid = sid_flag if sid_flag is not None else os.environ.get("CLAIMS_SID", "").strip()
-if my_sid and not SID_RE.match(my_sid):
-    warn.append("ВНИМАНИЕ, свой sid «%s» не по форме (нужно 8 hex в нижнем регистре, "
-                "например 1a2b3c4d) — без верного sid своя заявка от чужой не "
-                "отличается" % my_sid)
-    my_sid = ""
-    sid_broken = True
+if sid_flag is not None:
+    my_sid, my_sid_src = sid_flag, "--sid"
+elif "CLAIMS_SID" in os.environ:
+    my_sid, my_sid_src = os.environ["CLAIMS_SID"], "CLAIMS_SID"
 else:
-    sid_broken = False
+    my_sid, my_sid_src = "", ""
+if my_sid_src and not SID_RE.match(my_sid):
+    # Пустое значение — тоже ошибка: «--sid ""» задан, значит сессия ХОТЕЛА
+    # назваться, и молча работать «без sid» (своя заявка → ЗАНЯТО) — молчание.
+    warn.append("ВНИМАНИЕ, свой sid «%s» (%s) не по форме (нужно 8 hex в нижнем "
+                "регистре, например 1a2b3c4d) — без верного sid своя заявка от "
+                "чужой не отличается" % (my_sid, my_sid_src))
+    my_sid = ""
 
 
 def line_sid(who_field):
@@ -470,10 +478,12 @@ now = datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 def claim_expiry(line):
-    """Строка формата заявки (в любом месте файла) → срок «истекает», иначе
-    None. Маркер списка `- ` перед строкой допускается сам собой: он остаётся
-    в первом поле, а разбор смотрит только на пятое. Поле `СНЯТО`/`СНЯТА`
-    дальше по строке — заявка уже снята руками, свипу она не принадлежит."""
+    """Строка формата заявки (в любом месте файла) → (срок «истекает», снята
+    ли руками), иначе None. Маркер списка `- ` перед строкой допускается сам
+    собой: он остаётся в первом поле, а разбор смотрит только на пятое. Поле
+    `СНЯТО`/`СНЯТА` дальше по строке — заявка уже снята руками, свипу она не
+    принадлежит (переносить её как «протухла» — ложь), но в отчёте считается
+    отдельно, чтобы хвост был виден человеку."""
     fields = line.split(" · ")
     if len(fields) < 5:
         return None
@@ -487,25 +497,44 @@ def claim_expiry(line):
         datetime.strptime(expires, "%Y-%m-%d %H:%M")
     except ValueError:
         return None
-    if any(f.strip().startswith(("СНЯТО", "СНЯТА")) for f in fields[5:]):
-        return None
-    return expires
+    released = any(f.strip().startswith(("СНЯТО", "СНЯТА")) for f in fields[5:])
+    return expires, released
 
 
 def sweep_run():
-    """--sweep: отчёт о протухших по ВСЕМУ файлу; с --yes — перенос в архив."""
+    """--sweep: отчёт о протухших по всему файлу от первого `## `-заголовка
+    (шапка — проза с примерами формата, пример с реальной датой не должен
+    уехать в архив); с --yes — перенос в архив."""
     stale = []      # (индекс строки, срок)
     looked = 0
+    released_expired = 0
+    started = False
     for idx, line in enumerate(lines):
-        expires = claim_expiry(line)
-        if expires is None:
+        if not started:
+            started = line.startswith("## ")
+            if not started:
+                continue
+        parsed = claim_expiry(line)
+        if parsed is None:
+            continue
+        expires, released = parsed
+        if released:
+            if expires <= now:
+                released_expired += 1
             continue
         looked += 1
-        if expires < now:
+        if expires <= now:   # та же граница, что у живой проверки
             stale.append((idx, expires))
+    if not started:
+        warn.append("ВНИМАНИЕ, в файле нет ни одного `## `-заголовка — свипу не с чего "
+                    "начать (шапка не сканируется), проверь файл глазами")
+        finish()
     for idx, expires in stale:
         print("ПРОТУХЛА %s: %s" % (expires, lines[idx]))
-    print("строк формата заявки просмотрено: %d (весь файл, кроме снятых)" % looked)
+    print("строк формата заявки просмотрено: %d (весь файл от первого «## », кроме снятых)"
+          % looked)
+    print("снятых руками и истёкших: %d — свип их не трогает, можно удалить руками"
+          % released_expired)
     print("протухших: %d" % len(stale))
     if not yes:
         if stale:
@@ -517,8 +546,8 @@ def sweep_run():
         sys.exit(0)
     archive = os.path.join(os.path.dirname(claims), ARCHIVE_NAME)
     stale_idx = set(idx for idx, _ in stale)
-    moved = ["%s · протухла %s" % (lines[idx], now) for idx, _ in stale]
     kept = [l for i, l in enumerate(lines) if i not in stale_idx]
+    already = set()   # строки, которые в архиве уже есть (упавший прошлый перенос)
     try:
         if os.path.islink(archive) or os.path.islink(claims):
             raise OSError("%s или %s — симлинк, не пишу" % (archive, claims))
@@ -529,13 +558,24 @@ def sweep_run():
                 arch_text = arch_text.rstrip("\n") + "\n\n" + ARCHIVE_SECTION + "\n"
             if not arch_text.endswith("\n"):
                 arch_text += "\n"
+            # Перенос идёт в два файла и не атомарен: архив записан, а замена
+            # claims.md упала → строки в обоих. Следующий --yes не должен
+            # дописать их второй раз: строка, уже лежащая в архиве (без
+            # хвоста « · протухла …»), только удаляется из claims.md.
+            for arch_line in arch_text.split("\n"):
+                head, sep, _ = arch_line.rpartition(" · протухла ")
+                if sep:
+                    already.add(head)
         else:
             arch_text = ("# Архив заявок (перенесено claims-check.sh --sweep --yes)\n\n"
                          "Протухшие строки из claims.md; к каждой дописано "
                          "` · протухла <когда перенесена>`. Только история, "
                          "проверка живых заявок сюда не смотрит.\n\n"
                          + ARCHIVE_SECTION + "\n")
-        arch_text += "\n".join(moved) + "\n"
+        moved = ["%s · протухла %s" % (lines[idx], now)
+                 for idx, _ in stale if lines[idx] not in already]
+        if moved:
+            arch_text += "\n".join(moved) + "\n"
         tmp = archive + ".tmp.%d" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(arch_text)
@@ -547,8 +587,9 @@ def sweep_run():
     except OSError as exc:
         warn.append("ВНИМАНИЕ, перенос не выполнен (%s) — файлы проверь глазами" % exc)
         finish()
-    log_event(claims, "СВИП: перенесено %d в %s" % (len(moved), ARCHIVE_NAME))
-    print("перенесено в %s: %d" % (archive, len(moved)))
+    log_event(claims, "СВИП: перенесено %d в %s" % (len(stale), ARCHIVE_NAME))
+    print("перенесено в %s: %d (уже были в архиве, только удалены из claims.md: %d)"
+          % (archive, len(moved), len(stale) - len(moved)))
     sys.exit(0)
 
 

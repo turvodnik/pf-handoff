@@ -428,6 +428,10 @@ else fail=$((fail+1)); printf '  ❌ %-52s → rc=%s: %s\n' "--sid перекр�
 checkx "свой sid не по форме (XYZ)" ВНИМАНИЕ "не по форме" --sid XYZ "$TOOLS/AGENTS.md"
 checkx "свой sid 7 знаков" ВНИМАНИЕ "не по форме" --sid 1a2b3c4 "$TOOLS/AGENTS.md"
 checkx "свой sid верхний регистр" ВНИМАНИЕ "не по форме" --sid 1A2B3C4D "$TOOLS/AGENTS.md"
+checkx "свой sid пустой (--sid \"\")" ВНИМАНИЕ "не по форме" --sid "" "$TOOLS/AGENTS.md"
+out="$(CLAIMS_SID=" " bash "$SCRIPT" "$TOOLS/AGENTS.md" 2>&1)"; rc=$?
+if [ $rc -eq 2 ] && printf '%s' "$out" | grep -q "CLAIMS_SID"; then pass=$((pass+1)); printf '  ✅ %-52s → ВНИМАНИЕ\n' "CLAIMS_SID из пробела"
+else fail=$((fail+1)); printf '  ❌ %-52s → rc=%s: %s\n' "CLAIMS_SID из пробела" "$rc" "$(printf '%s' "$out" | head -1)"; fi
 # sid в СТРОКЕ не по форме — строка битая, как «срок не разобран»: даже при
 # совпадении «по буквам» (XYZ = XYZ) своей она не станет.
 claims "_tools/AGENTS.md · T-000 · claude sid:XYZ · взято 2026-01-01 00:00 · истекает $FUTURE"
@@ -457,7 +461,7 @@ echo "-- --sweep: протухшие по всему файлу (T-122, I-067) -
 # и T-139 три ретро подряд), строка списком `- `, уже снятая строка.
 ARCHIVE="$TOOLS/.agents/runtime/claims-archive.md"
 rm -f "$ARCHIVE"
-{ printf '# фикстура\n\n## Живые заявки\n'
+{ printf '# фикстура\n\nПример формата в шапке: a/b · T · кто · взято 2020-01-01 00:00 · истекает %s\n\n## Живые заявки\n' "$PAST"
   printf '%s\n' "_tools/AGENTS.md · T-000 · claude sid:$SID_A · взято 2026-01-01 00:00 · истекает $FUTURE"
   printf '%s\n' "_tools/живая-но-протухла · T-001 · claude · взято 2020-01-01 00:00 · истекает $PAST"
   printf '\n## Автопилот такой-то · claude · 2026-09-11\n'
@@ -476,8 +480,10 @@ if [ $rc -eq 0 ] && [ "$n" = 4 ] && [ "$before" = "$after" ] && [ ! -e "$ARCHIVE
    && [ "$(printf '%s\n' "$out" | grep -c '^ПРОТУХЛА ')" = 4 ] \
    && printf '%s' "$out" | grep -q "^ПРОТУХЛА $PAST: optimize/под-заголовком-2" \
    && printf '%s' "$out" | grep -q "^ПРОТУХЛА $PAST: - optimize/списком" \
-   && ! printf '%s' "$out" | grep -q "уже-снята"; then
-    pass=$((pass+1)); printf '  ✅ %-52s → протухших: 4, хеш тот же, архива нет\n' "--sweep: отчёт, весь файл, снятые мимо"
+   && ! printf '%s' "$out" | grep -q "уже-снята" \
+   && ! printf '%s' "$out" | grep -q "Пример формата в шапке" \
+   && printf '%s' "$out" | grep -q "^снятых руками и истёкших: 1 "; then
+    pass=$((pass+1)); printf '  ✅ %-52s → протухших: 4, шапка мимо, снятых: 1\n' "--sweep: отчёт, весь файл, снятые мимо"
 else
     fail=$((fail+1)); printf '  ❌ %-52s → rc=%s, протухших=%s, хеш %s\n' "--sweep: отчёт" "$rc" "$n" "$([ "$before" = "$after" ] && echo тот же || echo ИЗМЕНИЛСЯ)"
     printf '     вывод: %s\n' "$(printf '%s' "$out" | head -3)"
@@ -493,18 +499,31 @@ checkx "--sweep с областью" ВНИМАНИЕ "не принимает �
 out="$(bash "$SCRIPT" --sweep --yes 2>&1)"; rc=$?
 after_yes="$(shasum -a 256 "$CLAIMS" | cut -d' ' -f1)"
 arch_n="$(grep -c " · протухла [0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\} [0-9]\{2\}:[0-9]\{2\}$" "$ARCHIVE" 2>/dev/null)"
-left_n="$(grep -c "истекает $PAST$" "$CLAIMS")"
+left_n="$(grep "истекает $PAST$" "$CLAIMS" | grep -vc "Пример формата в шапке")"   # шапка остаётся
 if [ $rc -eq 0 ] && [ "$arch_n" = 4 ] && [ "$left_n" = 0 ] && [ "$before" != "$after_yes" ] \
    && grep -q "^## Архив протухших$" "$ARCHIVE" \
    && grep -q "^- optimize/списком .* · протухла " "$ARCHIVE" \
    && grep -q "^## Автопилот такой-то" "$CLAIMS" && grep -q "^Проза:" "$CLAIMS" \
    && grep -q "уже-снята" "$CLAIMS" && grep -q "живая-под-заголовком" "$CLAIMS" \
-   && grep -q "sid:$SID_A" "$CLAIMS"; then
+   && grep -q "sid:$SID_A" "$CLAIMS" && grep -q "^Пример формата в шапке" "$CLAIMS"; then
     pass=$((pass+1)); printf '  ✅ %-52s → 4 в архив с «протухла», в файле 0\n' "--sweep --yes: перенос"
 else
     fail=$((fail+1)); printf '  ❌ %-52s → rc=%s, в архиве=%s, осталось=%s\n' "--sweep --yes: перенос" "$rc" "${arch_n:-нет}" "$left_n"
     printf '     вывод: %s\n' "$(printf '%s' "$out" | head -3)"
 fi
+# Строка СВИП в логе событий — ровно одна на перенос (🟡-1 гейта).
+if [ "$(grep -c ' · СВИП: перенесено 4 в claims-archive.md · ' "$CLAIMS_LOG" 2>/dev/null)" = 1 ]; then
+    pass=$((pass+1)); printf '  ✅ %-52s → 1 строка СВИП\n' "--sweep --yes пишет СВИП в лог событий"
+else fail=$((fail+1)); printf '  ❌ %-52s → строк СВИП: %s\n' "--sweep --yes пишет СВИП" "$(grep -c 'СВИП' "$CLAIMS_LOG" 2>/dev/null)"; fi
+# Упавший прошлый перенос: архив записан, а claims.md — нет (строка в обоих).
+# Следующий --yes НЕ дублирует её в архиве, из claims.md удаляет.
+printf '%s\n' "optimize/под-заголовком-1 · гейт · claude (pf-reviewer) · взято 2020-01-01 00:00 · истекает $PAST" >> "$CLAIMS"
+out="$(bash "$SCRIPT" --sweep --yes 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && [ "$(grep -c '^optimize/под-заголовком-1 ' "$ARCHIVE")" = 1 ] \
+   && ! grep -q "^optimize/под-заголовком-1 " "$CLAIMS" && printf '%s' "$out" | grep -q "только удалены из claims.md: 1"; then
+    pass=$((pass+1)); printf '  ✅ %-52s → в архиве 1, из claims.md удалена\n' "--sweep --yes: дедуп после упавшего переноса"
+else fail=$((fail+1)); printf '  ❌ %-52s → rc=%s, в архиве=%s: %s\n' "дедуп" "$rc" "$(grep -c '^optimize/под-заголовком-1 ' "$ARCHIVE")" "$(printf '%s' "$out" | tail -1)"; fi
+after_yes="$(shasum -a 256 "$CLAIMS" | cut -d' ' -f1)"
 # Повторный --yes: переносить нечего, архив не растёт, файл не меняется.
 arch_before="$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)"
 out="$(bash "$SCRIPT" --sweep --yes 2>&1)"; rc=$?
