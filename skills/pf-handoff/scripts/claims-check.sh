@@ -29,7 +29,8 @@
 # выбирает одно молча.
 #
 # Использование:
-#   claims-check.sh <область>
+#   claims-check.sh [--sid <8hex>] <область>
+#   claims-check.sh --sweep [--yes]
 #     <область> — путь, который берёшь на запись. Любая ЗАПИСЬ пути годится
 #     (абсолютный, с `~`, с `..`, `./`, лишними слэшами, симлинками, в любом
 #     регистре и форме Unicode). Относительный отсчитывается от папки проектов
@@ -45,6 +46,39 @@
 #                   месте): у скилла, установленного копией в ~/.claude/skills,
 #                   место скрипта до мастерской не ведёт, там нужен TOOLS.
 #     CLAIMS_FILE — файл заявок целиком (перекрывает TOOLS).
+#     CLAIMS_SID  — свой идентификатор сессии (8 hex), то же, что `--sid`;
+#                   флаг важнее переменной.
+#
+#   Сессия в заявке (T-122, I-066): в поле «кто» можно дописать токен
+#   `sid:<8 hex>` — `claude (pf-executor) sid:1a2b3c4d`. Поле необязательно,
+#   старые строки без него проходят как раньше. Две сессии одного `claude`
+#   строка без sid не различает (T-052 дубль-диспатч, mandrycabrio 09.09,
+#   emwoody T-002 17.09 — исполнитель принял свою же заявку за чужую).
+#   С заданным своим sid (`--sid`/CLAIMS_SID) пересечение с заявкой ТОГО ЖЕ
+#   sid — `СВОБОДНО (своя): <строка>` (rc 0); другой sid или строка без sid —
+#   `ЗАНЯТО` (rc 1). Без своего sid поведение прежнее: всякое живое
+#   пересечение — ЗАНЯТО. Токен не по форме (`sid:XYZ`, 7 знаков, верхний
+#   регистр) — ВНИМАНИЕ (rc 2): опечатка в sid не имеет права выдать чужую
+#   заявку за свою или свою за чужую молча. Токен живёт ВНУТРИ поля «кто»,
+#   а не отдельным сегментом: число полей остаётся 5, позиция «истекает»
+#   (fields[4]) не сдвигается, и соседи на старой версии скрипта читают
+#   такую строку без ошибок (проверено на HEAD до правки).
+#
+#   Свип протухших (T-122, I-067): `--sweep` печатает `ПРОТУХЛА <срок>: <строка>`
+#   и итог `протухших: N`, файл НЕ трогает; `--sweep --yes` переносит найденное
+#   в `claims-archive.md` рядом с файлом заявок (секция `## Архив протухших`,
+#   к строке дописывается ` · протухла <YYYY-MM-DD HH:MM>`) и удаляет из
+#   `claims.md`. Уровень L2: `--yes` подтверждает человек.
+#   Границы сканирования — ВЕСЬ файл, а не только секция «Живые заявки»:
+#   в живом файле строки формата заявки лежат и под чужими `## `-заголовками
+#   (G-A4, T-139 — по парсеру живой секции это «история», и они висели там
+#   три ретро подряд). Строкой формата заявки считается любая строка (после
+#   необязательного маркера списка `- `), у которой ≥5 полей через ` · ` и
+#   пятое поле — `истекает YYYY-MM-DD HH:MM`; строка с полем `СНЯТО`/`СНЯТА`
+#   дальше по строке уже снята руками — её свип не трогает (перенести её как
+#   «протухла» было бы ложью). Свип-отчёт в событийный лог НЕ пишет: свип —
+#   не проверка заявки, а `hygiene-sweep.sh` считает каждую строку лога
+#   проверкой; `--yes` (мутация файла) записывается одной строкой `СВИП`.
 
 set -uo pipefail
 
@@ -59,7 +93,7 @@ else
     exit 2
 fi
 
-exec python3 - "$SELF_REAL" "${1-}" <<'PYEOF'
+exec python3 - "$SELF_REAL" "$@" <<'PYEOF'
 # -*- coding: utf-8 -*-
 import getpass
 import os
@@ -71,12 +105,80 @@ from datetime import datetime
 
 SECTION = "## Живые заявки"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+# sid — ровно 8 hex в нижнем регистре; токен ищется в поле «кто» (fields[2]).
+SID_RE = re.compile(r"^[0-9a-f]{8}$")
+SID_TOKEN_RE = re.compile(r"(?:^|\s)sid:(\S*)")
+ARCHIVE_NAME = "claims-archive.md"
+ARCHIVE_SECTION = "## Архив протухших"
 
 self_real = sys.argv[1]
-raw_scope = sys.argv[2] if len(sys.argv) > 2 else ""
 
 warn = []   # ВНИМАНИЕ — «не смог проверить»
 busy = []   # ЗАНЯТО
+own = []    # СВОБОДНО (своя) — пересечение с заявкой моей же сессии
+
+# ---- разбор аргументов руками: argparse печатает англоязычный usage и
+# выходит с rc 2 без слова ВНИМАНИЕ — а контракт «три ответа, молчания нет»
+# требует слова. Флаги: --sid <8hex>, --sweep, --yes; одна позиционная область.
+raw_scope = ""
+sweep = False
+yes = False
+sid_flag = None
+args = sys.argv[2:]
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--sid":
+        if i + 1 >= len(args):
+            warn.append("ВНИМАНИЕ, у --sid нет значения: --sid <8 hex>")
+            i += 1
+            continue
+        sid_flag = args[i + 1]
+        i += 2
+        continue
+    if a.startswith("--sid="):
+        sid_flag = a[len("--sid="):]
+    elif a == "--sweep":
+        sweep = True
+    elif a == "--yes":
+        yes = True
+    elif a.startswith("--") and len(a) > 2:
+        warn.append("ВНИМАНИЕ, неизвестный аргумент «%s»: claims-check.sh [--sid <8hex>] "
+                    "<путь> | --sweep [--yes]" % a)
+    elif raw_scope:
+        warn.append("ВНИМАНИЕ, область задана дважды («%s» и «%s»), одна проверка = "
+                    "одна область" % (raw_scope, a))
+    else:
+        raw_scope = a
+    i += 1
+
+if yes and not sweep:
+    warn.append("ВНИМАНИЕ, --yes имеет смысл только вместе с --sweep")
+if sweep and raw_scope:
+    warn.append("ВНИМАНИЕ, --sweep не принимает область («%s»): свип смотрит весь "
+                "файл, проверка области — отдельный вызов" % raw_scope)
+
+my_sid = sid_flag if sid_flag is not None else os.environ.get("CLAIMS_SID", "").strip()
+if my_sid and not SID_RE.match(my_sid):
+    warn.append("ВНИМАНИЕ, свой sid «%s» не по форме (нужно 8 hex в нижнем регистре, "
+                "например 1a2b3c4d) — без верного sid своя заявка от чужой не "
+                "отличается" % my_sid)
+    my_sid = ""
+    sid_broken = True
+else:
+    sid_broken = False
+
+
+def line_sid(who_field):
+    """Токен sid из поля «кто»: (sid, ошибка). Нет токена → (None, None);
+    токен есть, но не по форме → (None, текст ошибки)."""
+    m = SID_TOKEN_RE.search(who_field)
+    if not m:
+        return None, None
+    value = m.group(1)
+    if not SID_RE.match(value):
+        return None, "sid «%s» не по форме (8 hex в нижнем регистре)" % value
+    return value, None
 
 # ---- событийный лог (T-040, фикс-круг 2 — решение человека 15.08): каждая
 # проверка дописывает одну строку в журнал, ЧТОБЫ ЗАМЕР §8 стал возможен
@@ -169,6 +271,8 @@ def finish():
     verdict = "ЗАНЯТО" if busy else ("ВНИМАНИЕ" if warn else "СВОБОДНО")
     log_event(claims, verdict)
     for line in warn:
+        print(line)
+    for line in own:
         print(line)
     for line in busy:
         print(line)
@@ -296,22 +400,32 @@ def any_overlap(scopes, claims_forms):
     return any(overlaps(s, c) for s in scopes for c in claims_forms)
 
 
-if not raw_scope.strip():
+if warn:
+    # Ошибка в самих аргументах (неизвестный флаг, битый свой sid, --yes без
+    # --sweep, две области) — стоп до проверки: результат поверх неверно
+    # понятого вызова был бы правдой случайно («ЗАНЯТО» по чужой строке) или
+    # ложью («СВОБОДНО (своя)» по битому sid).
+    finish()
+
+if sweep:
+    scope_forms = []
+    scope_forms_for_log = "(свип протухших)"
+elif not raw_scope.strip():
     warn.append("ВНИМАНИЕ, не задана область, которую берёшь на запись: "
                 "claims-check.sh <путь>")
     finish()
+else:
+    try:
+        scope_forms, ambiguous = canon(raw_scope, from_cwd=True)
+    except (OSError, ValueError) as exc:
+        warn.append("ВНИМАНИЕ, не удалось разобрать твою область «%s» (%s) — "
+                    "читай файл заявок глазами" % (raw_scope, exc))
+        finish()
 
-try:
-    scope_forms, ambiguous = canon(raw_scope, from_cwd=True)
-except (OSError, ValueError) as exc:
-    warn.append("ВНИМАНИЕ, не удалось разобрать твою область «%s» (%s) — "
-                "читай файл заявок глазами" % (raw_scope, exc))
-    finish()
+    scope_forms_for_log = " | ".join(scope_forms)
 
-scope_forms_for_log = " | ".join(scope_forms)
-
-if ambiguous:
-    warn.append(ambiguous)
+    if ambiguous:
+        warn.append(ambiguous)
 
 # ---- файла заявок нет. Спокойный ответ допустим ТОЛЬКО когда каталог
 # .agents/runtime на месте, по пути не битый симлинк И корень ВЫЧИСЛЕН, а не
@@ -320,7 +434,7 @@ if ambiguous:
 # нет» поверх живых заявок в настоящем файле.
 if not os.path.isfile(claims):
     runtime_dir = os.path.dirname(claims)
-    if os.path.isdir(runtime_dir) and not os.path.islink(claims) and not overridden and workshop:
+    if os.path.isdir(runtime_dir) and not os.path.islink(claims) and not overridden and workshop and not sweep:
         if warn:
             finish()   # неоднозначная область важнее спокойного ответа
         log_event(claims, "СВОБОДНО")
@@ -353,6 +467,94 @@ except OSError as exc:
     finish()
 
 now = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def claim_expiry(line):
+    """Строка формата заявки (в любом месте файла) → срок «истекает», иначе
+    None. Маркер списка `- ` перед строкой допускается сам собой: он остаётся
+    в первом поле, а разбор смотрит только на пятое. Поле `СНЯТО`/`СНЯТА`
+    дальше по строке — заявка уже снята руками, свипу она не принадлежит."""
+    fields = line.split(" · ")
+    if len(fields) < 5:
+        return None
+    expires = fields[4].strip()
+    if not expires.startswith("истекает "):
+        return None
+    expires = expires[len("истекает "):]
+    if not DATE_RE.match(expires):
+        return None
+    try:
+        datetime.strptime(expires, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+    if any(f.strip().startswith(("СНЯТО", "СНЯТА")) for f in fields[5:]):
+        return None
+    return expires
+
+
+def sweep_run():
+    """--sweep: отчёт о протухших по ВСЕМУ файлу; с --yes — перенос в архив."""
+    stale = []      # (индекс строки, срок)
+    looked = 0
+    for idx, line in enumerate(lines):
+        expires = claim_expiry(line)
+        if expires is None:
+            continue
+        looked += 1
+        if expires < now:
+            stale.append((idx, expires))
+    for idx, expires in stale:
+        print("ПРОТУХЛА %s: %s" % (expires, lines[idx]))
+    print("строк формата заявки просмотрено: %d (весь файл, кроме снятых)" % looked)
+    print("протухших: %d" % len(stale))
+    if not yes:
+        if stale:
+            print("файл не тронут; перенести в %s — повтори с --yes (подтверждает человек)"
+                  % ARCHIVE_NAME)
+        sys.exit(0)
+    if not stale:
+        print("переносить нечего, файл не тронут")
+        sys.exit(0)
+    archive = os.path.join(os.path.dirname(claims), ARCHIVE_NAME)
+    stale_idx = set(idx for idx, _ in stale)
+    moved = ["%s · протухла %s" % (lines[idx], now) for idx, _ in stale]
+    kept = [l for i, l in enumerate(lines) if i not in stale_idx]
+    try:
+        if os.path.islink(archive) or os.path.islink(claims):
+            raise OSError("%s или %s — симлинк, не пишу" % (archive, claims))
+        if os.path.isfile(archive):
+            with open(archive, encoding="utf-8", errors="replace") as fh:
+                arch_text = fh.read()
+            if ARCHIVE_SECTION not in arch_text.split("\n"):
+                arch_text = arch_text.rstrip("\n") + "\n\n" + ARCHIVE_SECTION + "\n"
+            if not arch_text.endswith("\n"):
+                arch_text += "\n"
+        else:
+            arch_text = ("# Архив заявок (перенесено claims-check.sh --sweep --yes)\n\n"
+                         "Протухшие строки из claims.md; к каждой дописано "
+                         "` · протухла <когда перенесена>`. Только история, "
+                         "проверка живых заявок сюда не смотрит.\n\n"
+                         + ARCHIVE_SECTION + "\n")
+        arch_text += "\n".join(moved) + "\n"
+        tmp = archive + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(arch_text)
+        os.replace(tmp, archive)
+        tmp = claims + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(kept))
+        os.replace(tmp, claims)
+    except OSError as exc:
+        warn.append("ВНИМАНИЕ, перенос не выполнен (%s) — файлы проверь глазами" % exc)
+        finish()
+    log_event(claims, "СВИП: перенесено %d в %s" % (len(moved), ARCHIVE_NAME))
+    print("перенесено в %s: %d" % (archive, len(moved)))
+    sys.exit(0)
+
+
+if sweep:
+    sweep_run()
+
 live = False
 seen = False
 
@@ -404,14 +606,29 @@ for line in lines:
         warn.append("ВНИМАНИЕ, область заявки не разобрана (%s): %s" % (exc, line))
         continue
 
+    # sid проверяется у КАЖДОЙ живой строки, как дата и область, а не только
+    # у пересёкшейся: битый токен — битая строка, и «проверил, чисто» поверх
+    # неё невозможно (та же логика, что для «срок не разобран»).
+    claim_sid, sid_err = line_sid(fields[2])
+    if sid_err:
+        warn.append("ВНИМАНИЕ, %s: %s" % (sid_err, line))
+        continue
+
     if any_overlap(scope_forms, claim_forms):
+        if my_sid and claim_sid == my_sid:
+            own.append("СВОБОДНО (своя): " + line)
+            continue
         busy.append("ЗАНЯТО: " + line)
 
 if not seen:
     warn.append("ВНИМАНИЕ, секция «%s» не найдена — проверь файл глазами" % SECTION)
 
 if not busy and not warn:
-    print("СВОБОДНО: живых заявок, пересекающихся с «%s», нет" % raw_scope)
+    if own:
+        print("СВОБОДНО: с «%s» пересекаются только заявки моей сессии (sid:%s)"
+              % (raw_scope, my_sid))
+    else:
+        print("СВОБОДНО: живых заявок, пересекающихся с «%s», нет" % raw_scope)
 
 finish()
 PYEOF

@@ -383,5 +383,154 @@ else
 fi
 
 echo
+echo "-- sid: заявка = сессия (T-122, I-066) --"
+
+# checkx <имя> <ожидаемое> <обязательная подстрока> <аргументы скрипта…>
+# Как check, но принимает флаги (--sid, --sweep) и требует подстроку в выводе:
+# «СВОБОДНО (своя)» и «СВОБОДНО» дают один код 0, различить их может только
+# текст.
+checkx() {
+    local name="$1" want="$2" also="$3"; shift 3
+    local out rc state
+    out="$(bash "$SCRIPT" "$@" 2>&1)"; rc=$?
+    case "$rc" in
+        0) state="СВОБОДНО" ;;
+        1) state="ЗАНЯТО" ;;
+        2) state="ВНИМАНИЕ" ;;
+        *) state="rc=$rc" ;;
+    esac
+    if [ "$state" = "$want" ] && printf '%s' "$out" | grep -q "$want" \
+       && printf '%s' "$out" | grep -qF -- "$also"; then
+        pass=$((pass + 1)); printf '  ✅ %-52s → %s\n' "$name" "$state"
+    else
+        fail=$((fail + 1))
+        printf '  ❌ %-52s → ожидалось %s + «%s», получено %s\n' "$name" "$want" "$also" "$state"
+        printf '     вывод: %s\n' "$(printf '%s' "$out" | head -2)"
+    fi
+}
+
+SID_A="1a2b3c4d"; SID_B="deadbeef"
+claims "_tools/AGENTS.md · T-000 · claude (pf-executor) sid:$SID_A · взято 2026-01-01 00:00 · истекает $FUTURE"
+# Своего sid у проверяющего нет — строка с sid чужая по определению (старое
+# поведение: любое живое пересечение занято).
+checkx "sid в строке, у проверяющего sid нет" ЗАНЯТО "ЗАНЯТО: _tools/AGENTS.md" "$TOOLS/AGENTS.md"
+checkx "тот же sid через --sid" СВОБОДНО "СВОБОДНО (своя): _tools/AGENTS.md" --sid "$SID_A" "$TOOLS/AGENTS.md"
+out="$(CLAIMS_SID="$SID_A" bash "$SCRIPT" "$TOOLS/AGENTS.md" 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && printf '%s' "$out" | grep -qF "СВОБОДНО (своя)"; then
+    pass=$((pass+1)); printf '  ✅ %-52s → СВОБОДНО (своя)\n' "тот же sid через CLAIMS_SID"
+else fail=$((fail+1)); printf '  ❌ %-52s → rc=%s: %s\n' "тот же sid через CLAIMS_SID" "$rc" "$(printf '%s' "$out" | head -1)"; fi
+checkx "другой sid → чужая" ЗАНЯТО "ЗАНЯТО: _tools/AGENTS.md" --sid "$SID_B" "$TOOLS/AGENTS.md"
+# Флаг важнее переменной: --sid чужой поверх CLAIMS_SID своего — заявка чужая.
+out="$(CLAIMS_SID="$SID_A" bash "$SCRIPT" --sid "$SID_B" "$TOOLS/AGENTS.md" 2>&1)"; rc=$?
+if [ $rc -eq 1 ]; then pass=$((pass+1)); printf '  ✅ %-52s → ЗАНЯТО\n' "--sid перекрывает CLAIMS_SID"
+else fail=$((fail+1)); printf '  ❌ %-52s → rc=%s: %s\n' "--sid перекрывает CLAIMS_SID" "$rc" "$(printf '%s' "$out" | head -1)"; fi
+# Свой sid не по форме — ВНИМАНИЕ, а не «чужая» и не «своя» наугад.
+checkx "свой sid не по форме (XYZ)" ВНИМАНИЕ "не по форме" --sid XYZ "$TOOLS/AGENTS.md"
+checkx "свой sid 7 знаков" ВНИМАНИЕ "не по форме" --sid 1a2b3c4 "$TOOLS/AGENTS.md"
+checkx "свой sid верхний регистр" ВНИМАНИЕ "не по форме" --sid 1A2B3C4D "$TOOLS/AGENTS.md"
+# sid в СТРОКЕ не по форме — строка битая, как «срок не разобран»: даже при
+# совпадении «по буквам» (XYZ = XYZ) своей она не станет.
+claims "_tools/AGENTS.md · T-000 · claude sid:XYZ · взято 2026-01-01 00:00 · истекает $FUTURE"
+checkx "sid в строке не по форме" ВНИМАНИЕ "не по форме" "$TOOLS/AGENTS.md"
+claims "_tools/AGENTS.md · T-000 · claude sid:1A2B3C4D · взято 2026-01-01 00:00 · истекает $FUTURE"
+checkx "sid в строке верхний регистр" ВНИМАНИЕ "не по форме" --sid 1a2b3c4d "$TOOLS/AGENTS.md"
+# Старый корпус: строка без sid проходит как раньше — и с заданным своим sid
+# она чужая (нет sid ≠ мой sid).
+claims "_tools/AGENTS.md · T-000 · другая сессия · взято 2026-01-01 00:00 · истекает $FUTURE"
+check  "строка без sid, проверяющий без sid (старый корпус)" ЗАНЯТО "$TOOLS/AGENTS.md"
+checkx "строка без sid при своём --sid → чужая" ЗАНЯТО "ЗАНЯТО: _tools/AGENTS.md" --sid "$SID_A" "$TOOLS/AGENTS.md"
+# Своя заявка рядом с чужой на тот же путь: чужая побеждает (код 1), но
+# своя всё равно названа — обе строки в выводе.
+claims "_tools/AGENTS.md · T-000 · claude sid:$SID_A · взято 2026-01-01 00:00 · истекает $FUTURE" \
+       "_tools/AGENTS.md · T-001 · claude sid:$SID_B · взято 2026-01-01 00:00 · истекает $FUTURE"
+checkx "своя + чужая на один путь → ЗАНЯТО, своя названа" ЗАНЯТО "СВОБОДНО (своя)" --sid "$SID_A" "$TOOLS/AGENTS.md"
+# Неизвестный флаг и --yes без --sweep — громко, не «свободно».
+checkx "неизвестный флаг --foo" ВНИМАНИЕ "неизвестный аргумент" --foo "$TOOLS/AGENTS.md"
+checkx "--yes без --sweep" ВНИМАНИЕ "--yes" --yes "$TOOLS/AGENTS.md"
+
+echo
+echo "-- --sweep: протухшие по всему файлу (T-122, I-067) --"
+
+# Фикстура повторяет устройство ЖИВОГО файла: шапка, живая секция с одной
+# живой строкой, затем чужой «## »-заголовок с прозой И строками формата
+# заявки под ним (по парсеру живой секции — история; именно там висели G-A4
+# и T-139 три ретро подряд), строка списком `- `, уже снятая строка.
+ARCHIVE="$TOOLS/.agents/runtime/claims-archive.md"
+rm -f "$ARCHIVE"
+{ printf '# фикстура\n\n## Живые заявки\n'
+  printf '%s\n' "_tools/AGENTS.md · T-000 · claude sid:$SID_A · взято 2026-01-01 00:00 · истекает $FUTURE"
+  printf '%s\n' "_tools/живая-но-протухла · T-001 · claude · взято 2020-01-01 00:00 · истекает $PAST"
+  printf '\n## Автопилот такой-то · claude · 2026-09-11\n'
+  printf 'Проза: области, дословная команда, статус.\n'
+  printf '%s\n' "optimize/под-заголовком-1 · гейт · claude (pf-reviewer) · взято 2020-01-01 00:00 · истекает $PAST"
+  printf '%s\n' "optimize/под-заголовком-2 · гейт · claude (pf-reviewer) · взято 2020-01-01 00:00 · истекает $PAST"
+  printf '%s\n' "- optimize/списком · автопилот · claude · взято 2020-01-01 00:00 · истекает $PAST"
+  printf '%s\n' "optimize/уже-снята · аудит · grok · взято 2020-01-01 00:00 · истекает $PAST · СНЯТО 2020-01-02 00:00"
+  printf '%s\n' "optimize/живая-под-заголовком · T-002 · claude · взято 2026-01-01 00:00 · истекает $FUTURE"
+} | w "$CLAIMS"
+before="$(shasum -a 256 "$CLAIMS" | cut -d' ' -f1)"
+out="$(bash "$SCRIPT" --sweep 2>&1)"; rc=$?
+after="$(shasum -a 256 "$CLAIMS" | cut -d' ' -f1)"
+n="$(printf '%s' "$out" | sed -n 's/^протухших: //p')"
+if [ $rc -eq 0 ] && [ "$n" = 4 ] && [ "$before" = "$after" ] && [ ! -e "$ARCHIVE" ] \
+   && [ "$(printf '%s\n' "$out" | grep -c '^ПРОТУХЛА ')" = 4 ] \
+   && printf '%s' "$out" | grep -q "^ПРОТУХЛА $PAST: optimize/под-заголовком-2" \
+   && printf '%s' "$out" | grep -q "^ПРОТУХЛА $PAST: - optimize/списком" \
+   && ! printf '%s' "$out" | grep -q "уже-снята"; then
+    pass=$((pass+1)); printf '  ✅ %-52s → протухших: 4, хеш тот же, архива нет\n' "--sweep: отчёт, весь файл, снятые мимо"
+else
+    fail=$((fail+1)); printf '  ❌ %-52s → rc=%s, протухших=%s, хеш %s\n' "--sweep: отчёт" "$rc" "$n" "$([ "$before" = "$after" ] && echo тот же || echo ИЗМЕНИЛСЯ)"
+    printf '     вывод: %s\n' "$(printf '%s' "$out" | head -3)"
+fi
+# Парсер живой секции по-прежнему смотрит ТОЛЬКО в секцию: протухшая живая
+# строка молчит, строка под «## » не занимает — свип не менял границы проверки.
+checkx "живая проверка после --sweep: границы прежние" СВОБОДНО "СВОБОДНО (своя)" --sid "$SID_A" "$TOOLS/AGENTS.md"
+check  "под-заголовком не занимает (свип не расширил проверку)" СВОБОДНО "$PROJ/optimize/живая-под-заголовком"
+# --sweep с областью — ВНИМАНИЕ (свип не проверка области).
+checkx "--sweep с областью" ВНИМАНИЕ "не принимает область" --sweep "$TOOLS/AGENTS.md"
+# --sweep --yes: 4 строки в архив с пометкой «протухла», в файле их 0,
+# живые (в секции и под заголовком) и снятая — на месте, заголовки и проза целы.
+out="$(bash "$SCRIPT" --sweep --yes 2>&1)"; rc=$?
+after_yes="$(shasum -a 256 "$CLAIMS" | cut -d' ' -f1)"
+arch_n="$(grep -c " · протухла [0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\} [0-9]\{2\}:[0-9]\{2\}$" "$ARCHIVE" 2>/dev/null)"
+left_n="$(grep -c "истекает $PAST$" "$CLAIMS")"
+if [ $rc -eq 0 ] && [ "$arch_n" = 4 ] && [ "$left_n" = 0 ] && [ "$before" != "$after_yes" ] \
+   && grep -q "^## Архив протухших$" "$ARCHIVE" \
+   && grep -q "^- optimize/списком .* · протухла " "$ARCHIVE" \
+   && grep -q "^## Автопилот такой-то" "$CLAIMS" && grep -q "^Проза:" "$CLAIMS" \
+   && grep -q "уже-снята" "$CLAIMS" && grep -q "живая-под-заголовком" "$CLAIMS" \
+   && grep -q "sid:$SID_A" "$CLAIMS"; then
+    pass=$((pass+1)); printf '  ✅ %-52s → 4 в архив с «протухла», в файле 0\n' "--sweep --yes: перенос"
+else
+    fail=$((fail+1)); printf '  ❌ %-52s → rc=%s, в архиве=%s, осталось=%s\n' "--sweep --yes: перенос" "$rc" "${arch_n:-нет}" "$left_n"
+    printf '     вывод: %s\n' "$(printf '%s' "$out" | head -3)"
+fi
+# Повторный --yes: переносить нечего, архив не растёт, файл не меняется.
+arch_before="$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)"
+out="$(bash "$SCRIPT" --sweep --yes 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && printf '%s' "$out" | grep -q "^протухших: 0" \
+   && [ "$after_yes" = "$(shasum -a 256 "$CLAIMS" | cut -d' ' -f1)" ] \
+   && [ "$arch_before" = "$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)" ]; then
+    pass=$((pass+1)); printf '  ✅ %-52s → протухших: 0, файлы не тронуты\n' "--sweep --yes повторно (идемпотентность)"
+else fail=$((fail+1)); printf '  ❌ %-52s → rc=%s: %s\n' "--sweep --yes повторно" "$rc" "$(printf '%s' "$out" | head -2)"; fi
+# Второй перенос ДОПИСЫВАЕТ в существующий архив под ту же секцию, не затирает.
+claims "_tools/ещё-протухла · T-003 · claude · взято 2020-01-01 00:00 · истекает $PAST"
+out="$(bash "$SCRIPT" --sweep --yes 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && [ "$(grep -c '^## Архив протухших$' "$ARCHIVE")" = 1 ] \
+   && [ "$(grep -c ' · протухла 20' "$ARCHIVE")" = 5 ] && grep -q "под-заголовком-1" "$ARCHIVE"; then
+    pass=$((pass+1)); printf '  ✅ %-52s → 5 строк, секция одна\n' "--sweep --yes: архив дописывается"
+else fail=$((fail+1)); printf '  ❌ %-52s → rc=%s, секций=%s, строк=%s\n' "архив дописывается" "$rc" "$(grep -c '^## Архив протухших$' "$ARCHIVE")" "$(grep -c ' · протухла 20' "$ARCHIVE")"; fi
+# Свип-отчёт в событийный лог не пишет (hygiene-sweep считает каждую строку
+# проверкой); --yes пишет одну строку СВИП.
+rm -f "$CLAIMS_LOG"
+bash "$SCRIPT" --sweep >/dev/null 2>&1
+if [ ! -e "$CLAIMS_LOG" ] || [ "$(wc -l < "$CLAIMS_LOG" | tr -d ' ')" = 0 ]; then
+    pass=$((pass+1)); printf '  ✅ %-52s → лог пуст\n' "--sweep без --yes не пишет в лог событий"
+else fail=$((fail+1)); printf '  ❌ %-52s → строк в логе: %s\n' "--sweep не пишет в лог" "$(wc -l < "$CLAIMS_LOG" | tr -d ' ')"; fi
+# Файла заявок нет — свипу нечего сканировать, и это ВНИМАНИЕ, не «протухших: 0».
+rm -f "$CLAIMS" "$ARCHIVE"
+checkx "--sweep без файла заявок" ВНИМАНИЕ "файла заявок нет" --sweep
+
+echo
 echo "итого: успешно $pass, провалено $fail"
 [ "$fail" -eq 0 ] || exit 1
