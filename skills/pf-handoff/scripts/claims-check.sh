@@ -477,14 +477,32 @@ except OSError as exc:
 now = datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+LIST_MARKER_RE = re.compile(r"^\s*[-*]\s+")
+
+
+def claim_fields(line):
+    """Единый разбор строки заявки для живой проверки И свипа: необязательный
+    маркер списка `- ` перед областью снимается, дальше поля через ` · `.
+    Одна функция на оба места нарочно: на финале 19.09 живая проверка брала
+    первое поле как есть, `- optimize/SPEC.md` канонизировалось в несуществующий
+    путь и давало тихое СВОБОДНО поверх живой заявки, которую свип видел."""
+    return LIST_MARKER_RE.sub("", line, count=1).split(" · ")
+
+
+def claim_released(fields):
+    """Поле `СНЯТО`/`СНЯТА` после пятого — заявка снята руками: для свипа она
+    не «протухла», для живой проверки она свободна (не ЗАНЯТО)."""
+    return any(f.strip().startswith(("СНЯТО", "СНЯТА")) for f in fields[5:])
+
+
 def claim_expiry(line):
     """Строка формата заявки (в любом месте файла) → (срок «истекает», снята
-    ли руками), иначе None. Маркер списка `- ` перед строкой допускается сам
-    собой: он остаётся в первом поле, а разбор смотрит только на пятое. Поле
+    ли руками), иначе None. Маркер списка `- ` перед строкой допускается
+    (claim_fields), разбор смотрит только на пятое поле. Поле
     `СНЯТО`/`СНЯТА` дальше по строке — заявка уже снята руками, свипу она не
     принадлежит (переносить её как «протухла» — ложь), но в отчёте считается
     отдельно, чтобы хвост был виден человеку."""
-    fields = line.split(" · ")
+    fields = claim_fields(line)
     if len(fields) < 5:
         return None
     expires = fields[4].strip()
@@ -497,8 +515,7 @@ def claim_expiry(line):
         datetime.strptime(expires, "%Y-%m-%d %H:%M")
     except ValueError:
         return None
-    released = any(f.strip().startswith(("СНЯТО", "СНЯТА")) for f in fields[5:])
-    return expires, released
+    return expires, claim_released(fields)
 
 
 def sweep_run():
@@ -613,7 +630,7 @@ for line in lines:
     if not live or not line.strip():
         continue
 
-    fields = line.split(" · ")
+    fields = claim_fields(line)
     if len(fields) < 5:
         warn.append("ВНИМАНИЕ, строка не разобрана (проверь глазами): " + line)
         continue
@@ -635,6 +652,10 @@ for line in lines:
         datetime.strptime(expires, "%Y-%m-%d %H:%M")
     except ValueError:
         warn.append("ВНИМАНИЕ, такой даты нет в календаре: " + line)
+        continue
+    if claim_released(fields):
+        # Снята руками (поле `СНЯТА`/`СНЯТО`) — свободна, как и для свипа:
+        # раньше живая проверка отвечала на такую строку ЗАНЯТО (финал 19.09).
         continue
     if expires <= now:
         # Протухшая заявка свободна и молчит: брошенная строка не имеет права
