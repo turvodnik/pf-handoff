@@ -10,12 +10,88 @@ set -u
 # без PF_EFFECTIVE_HOME.
 PF_EFFECTIVE_HOME="${HOME:-${TMPDIR:-/tmp}}"
 
+# resolve_limits_script — T-136: находит limits.sh (pf-do, T-133) тем же
+# резолвером, что council.sh/codex-review.sh для соседних скриптов pf-do:
+# ~/.claude → ~/.codex → ~/.gemini, первый существующий путь. В дистрибутиве
+# pf-handoff без pf-do резолвер не находит ничего — сегмент/строка молча
+# опускаются (контракт тикета). PF_LIMITS_SCRIPT — override пути к скрипту:
+# основной способ подмены в тестах, но действует и в бою (тот же уровень
+# доверия к переменным окружения, что у PF_STATUSLINE_CONFIG/
+# CONTEXT_HOOKS_ORCA_STATUSLINE — требует контроля над env процесса).
+resolve_limits_script() {
+  if [ -n "${PF_LIMITS_SCRIPT:-}" ]; then printf '%s' "$PF_LIMITS_SCRIPT"; return 0; fi
+  ls "$PF_EFFECTIVE_HOME/.claude/skills/pf-do/scripts/limits.sh" \
+     "$PF_EFFECTIVE_HOME/.codex/skills/pf-do/scripts/limits.sh" \
+     "$PF_EFFECTIVE_HOME/.gemini/skills/pf-do/scripts/limits.sh" 2>/dev/null | head -1
+}
+
+# get_limits_line DIR — «Лимиты: …» строка (limits.sh --line, ≤120 знаков),
+# с внешним watchdog 3 с (limits.sh уже даёт себе внутренние 5 с на Orca —
+# снаружи нужен более короткий предел, SessionStart не должен ощутимо тормозить
+# старт сессии). Нет скрипта / не исполняем / ошибка / таймаут → пустая строка,
+# rc run() не меняется. DIR передаём как cwd — limits.sh ищет .agents/limits.json
+# вверх от него (проектный файл переопределяет встроенный).
+get_limits_line() {
+  local dir="$1" script tmp pid watcher rc out
+  script=$(resolve_limits_script)
+  [ -n "$script" ] && [ -x "$script" ] || return 0
+  tmp=$(mktemp "${TMPDIR:-/tmp}/pf-limits-line.XXXXXX" 2>/dev/null) || return 0
+  # `exec` вместо простой команды в подоболочке (T-133 урок): под /bin/bash
+  # 3.2 (macOS floor) подоболочка НЕ схлопывается в exec-вызов, и TERM,
+  # посланный $pid, убивает саму подоболочку, а не скрипт — limits.sh
+  # (и его дочерний Orca) продолжает жить до своего 5-секундного watchdog.
+  # `exec` внутри подоболочки заменяет её процесс скриптом — TERM доходит.
+  ( cd "$dir" 2>/dev/null || cd /; exec "$script" --line >"$tmp" 2>/dev/null ) &
+  pid=$!
+  # По T-133 сам limits.sh на TERM печатает «Лимиты: неизвестно» с rc 0 —
+  # rc не отличит «успел ответить» от «убит по таймауту». Маркер watcher'а
+  # отличает: файл создаётся, ТОЛЬКО если watchdog реально сработал.
+  # Ревью 🔴1: watcher-подоболочка наследует write-end пайпа $(get_limits_line …)
+  # (это функция вызывается через command substitution) — `sleep 3` без
+  # собственного перенаправления держит пайп открытым все 3 с, даже когда
+  # $script отвечает мгновенно (kill "$watcher" ниже убивает ТОЛЬКО саму
+  # подоболочку, sleep — независимый процесс, унаследовавший тот же fd).
+  # >/dev/null 2>&1 закрывает watcher'у доступ к этому пайпу — теперь
+  # закрытие зависит только от завершения "$pid".
+  ( sleep 3; kill -TERM "$pid" 2>/dev/null && : > "$tmp.timeout" ) >/dev/null 2>&1 &
+  watcher=$!
+  wait "$pid" 2>/dev/null; rc=$?
+  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
+  # Codex-препасс: rc игнорировался — ошибка limits.sh (упал/убит сигналом,
+  # но не нашим TERM) могла напечатать частичный stdout в $tmp. Контракт
+  # «ошибка → ничего не печатать» — печатаем только rc=0 без маркера таймаута.
+  if [ -f "$tmp.timeout" ] || [ "$rc" -ne 0 ]; then
+    out=""
+  else
+    out=$(cat "$tmp" 2>/dev/null)
+  fi
+  rm -f "$tmp" "$tmp.timeout" 2>/dev/null
+  printf '%s' "$out"
+}
+
 # Единственная точка вывода additionalContext (переиспользуется всеми путями
 # выхода run(), включая «cwd не проект» до появления HANDOFF-контекста).
-# Локальные переменные вызывающей run() (has_jq) видны здесь по динамической
-# области видимости bash — emit_ctx вызывается только из run().
+# Локальные переменные вызывающей run() (has_jq, project_dir) видны здесь по
+# динамической области видимости bash — emit_ctx вызывается только из run(),
+# и всегда после того, как project_dir уже определён.
+# T-136: после уже собранного контекста — одна строка limits.sh --line, если
+# она есть (иначе исходный текст ctx не меняется — «после существующего
+# вывода»/byte-for-byte без данных).
 emit_ctx() {
-  local ctx="$1"
+  local ctx="$1" limits_line
+  limits_line=$(get_limits_line "${project_dir:-.}")
+  if [ -n "$limits_line" ]; then
+    if [ -n "$ctx" ]; then
+      ctx="$ctx
+$limits_line"
+    else
+      ctx="$limits_line"
+    fi
+  fi
+  # Ничего собрать не удалось (ни warn/HANDOFF, ни лимитов) -> молчим, как
+  # раньше (каждый вызывающий сайт теперь безусловный — см. правки T-136 —
+  # именно эта проверка сохраняет прежнее «нет output» на пустом контексте).
+  [ -n "$ctx" ] || return 0
   if [ "$has_jq" = 1 ]; then
     jq -n --arg ctx "$ctx" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
   else
@@ -80,7 +156,7 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
 
   handoff_dir="$project_dir/.agents/runtime/handoff"
   if [ ! -d "$handoff_dir" ]; then
-    [ -n "$warn" ] && emit_ctx "$warn"
+    emit_ctx "$warn"
     return 0
   fi
 
@@ -115,7 +191,7 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
     fi
   done
   if [ -z "$listing" ]; then
-    [ -n "$warn" ] && emit_ctx "$warn"
+    emit_ctx "$warn"
     return 0
   fi
 
@@ -140,7 +216,7 @@ $line"
   done <<< "$top"
 
   if [ -z "$context_lines" ]; then
-    [ -n "$warn" ] && emit_ctx "$warn"
+    emit_ctx "$warn"
     return 0
   fi
 

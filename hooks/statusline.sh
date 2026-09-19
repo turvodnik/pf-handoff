@@ -39,6 +39,83 @@ sl_int_or_null() {
   case "$raw" in ''|*[!0-9]*) printf 'null' ;; *) printf '%s' "$raw" ;; esac
 }
 
+# T-136: same resolver as sessionstart.sh (council.sh/codex-review.sh style —
+# ~/.claude -> ~/.codex -> ~/.gemini, first hit). PF_LIMITS_SCRIPT overrides
+# the path: the main way tests substitute a fake script, but it acts in prod
+# too (same trust level as PF_STATUSLINE_CONFIG/CONTEXT_HOOKS_ORCA_STATUSLINE —
+# needs control over the process env either way). No pf-do in the
+# distribution -> nothing found -> segment silently stays hidden.
+resolve_limits_script() {
+  if [ -n "${PF_LIMITS_SCRIPT:-}" ]; then printf '%s' "$PF_LIMITS_SCRIPT"; return 0; fi
+  ls "$PF_EFFECTIVE_HOME/.claude/skills/pf-do/scripts/limits.sh" \
+     "$PF_EFFECTIVE_HOME/.codex/skills/pf-do/scripts/limits.sh" \
+     "$PF_EFFECTIVE_HOME/.gemini/skills/pf-do/scripts/limits.sh" 2>/dev/null | head -1
+}
+
+# call_limits_json_with_watchdog SCRIPT — `"$script" --json` with an external
+# 1 s watchdog (review round 1, 🟡 2): statusline runs on every turn, and
+# `limits.sh` itself only bounds Orca at 5 s — a slow/broken/fake script would
+# stall the whole status line for up to that long on every cache miss. Same
+# pattern as sessionstart.sh's get_limits_line (exec in the subshell so a
+# TERM under /bin/bash 3.2 reaches the real process, not just the wrapper;
+# watcher's own stdout/stderr redirected to /dev/null — round-1 🔴 1 lesson,
+# otherwise the watcher subshell would hold the command-substitution pipe
+# open for the full 1 s even on a fast answer). Timeout or nonzero rc -> "".
+call_limits_json_with_watchdog() {
+  local script="$1" tmp pid watcher rc out
+  tmp=$(mktemp "${TMPDIR:-/tmp}/pf-limits-json.XXXXXX" 2>/dev/null) || return 1
+  ( exec "$script" --json >"$tmp" 2>/dev/null ) &
+  pid=$!
+  ( sleep 1; kill -TERM "$pid" 2>/dev/null && : > "$tmp.timeout" ) >/dev/null 2>&1 &
+  watcher=$!
+  wait "$pid" 2>/dev/null; rc=$?
+  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
+  if [ -f "$tmp.timeout" ] || [ "$rc" -ne 0 ]; then
+    out=""
+  else
+    out=$(cat "$tmp" 2>/dev/null)
+  fi
+  rm -f "$tmp" "$tmp.timeout" 2>/dev/null
+  [ -n "$out" ] || return 1
+  printf '%s' "$out"
+}
+
+# get_limits_json — `limits.sh --json`, cached PF_EFFECTIVE_HOME/.claude/context-state/
+# limits-line.txt for 60 s (statusline runs every turn; a live `limits.sh --json`
+# call measured ~167-660 ms on this machine, above the 150 ms budget — see the
+# ticket's measurement requirement). No script / empty output / not valid
+# JSON (review round 1, 💭 5 — a non-JSON answer, e.g. a stray "Лимиты:
+# неизвестно" line, would otherwise sit in the cache for 60 s hiding a
+# segment that the very next call could have filled) -> nothing printed,
+# cache left untouched.
+get_limits_json() {
+  local script cache_dir cache_file now mtime out
+  script=$(resolve_limits_script)
+  [ -n "$script" ] && [ -x "$script" ] || return 1
+  cache_dir="$PF_EFFECTIVE_HOME/.claude/context-state"
+  cache_file="$cache_dir/limits-line.txt"
+  now=$(date +%s)
+  if [ -f "$cache_file" ]; then
+    mtime=$(stat -f %m "$cache_file" 2>/dev/null) || mtime=""
+    case "$mtime" in ''|*[!0-9]*) mtime=$(stat -c %Y "$cache_file" 2>/dev/null) || mtime="" ;; esac
+    case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+    if [ $(( now - mtime )) -lt 60 ] && [ -s "$cache_file" ]; then
+      cat "$cache_file" 2>/dev/null
+      return 0
+    fi
+  fi
+  out=$(call_limits_json_with_watchdog "$script") || return 1
+  [ -n "$out" ] || return 1
+  if [ "$has_jq" = 1 ]; then
+    printf '%s' "$out" | jq -e . >/dev/null 2>&1 || return 1
+  else
+    printf '%s' "$out" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1 || return 1
+  fi
+  mkdir -p "$cache_dir" 2>/dev/null
+  printf '%s' "$out" > "$cache_file.tmp.$$" 2>/dev/null && mv -f "$cache_file.tmp.$$" "$cache_file" 2>/dev/null
+  printf '%s' "$out"
+}
+
 run() {
   local input
   input=$(cat)
@@ -125,7 +202,7 @@ print("\x1f".join(row))' 2>/dev/null)
   # бар, разделитель, цвета. Нет файла или он кривой — дефолты (вид без конфига
   # идентичен v1.5.0). Env-переопределение пути — для тестов.
   local cfg_file="${PF_STATUSLINE_CONFIG:-$PF_EFFECTIVE_HOME/.config/pf-handoff/statusline.json}"
-  local cfg_l1="model,effort,context,branch" cfg_l2="session,weekly"
+  local cfg_l1="model,effort,context,branch" cfg_l2="session,weekly,helpers"
   local cfg_bw=20 cfg_bf="█" cfg_be="░" cfg_sep=" | " cfg_colors=1
   if [ -f "$cfg_file" ] && [ -r "$cfg_file" ]; then
     local crow=""
@@ -297,6 +374,43 @@ except Exception:
     case "${cost_usd:-null}" in null|''|*[!0-9.]*) return 0 ;; esac
     printf '%s' "${C_BLU}Cost:${C_RST} \$$(awk -v v="$cost_usd" 'BEGIN{printf "%.2f", v+0}')"
   }
+  # seg_helpers (T-136): `L: Cx 0 % · G 38 % · Gg 0 %` — Codex/Grok/Google
+  # weekly(hour) usage from limits.sh --json. Claude 5h/7d is seg_session/
+  # seg_weekly already — not duplicated here. Missing provider -> that one
+  # part is dropped (limits.sh --line convention); no data at all -> segment
+  # is empty (nothing to print, build_line drops it like every other seg_*).
+  seg_helpers() {
+    local json cx g gg parts=""
+    json=$(get_limits_json) || return 0
+    [ -n "${json:-}" ] || return 0
+    if [ "$has_jq" = 1 ]; then
+      cx=$(printf '%s' "$json" | jq -r 'if (.providers.codex.weekly.used|type)=="number" then (.providers.codex.weekly.used|floor|tostring) else "" end' 2>/dev/null)
+      g=$(printf '%s' "$json" | jq -r 'if (.providers.grok.weekly.used|type)=="number" then (.providers.grok.weekly.used|floor|tostring) else "" end' 2>/dev/null)
+      gg=$(printf '%s' "$json" | jq -r 'if (.providers.google.hour.used|type)=="number" then (.providers.google.hour.used|floor|tostring) else "" end' 2>/dev/null)
+    else
+      local row
+      row=$(printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+prov = d.get("providers") if isinstance(d.get("providers"), dict) else {}
+def used(name, key):
+    p = prov.get(name) if isinstance(prov.get(name), dict) else {}
+    w = p.get(key) if isinstance(p.get(key), dict) else {}
+    u = w.get("used")
+    return str(int(u)) if isinstance(u, (int, float)) and not isinstance(u, bool) else ""
+print("\x1f".join([used("codex", "weekly"), used("grok", "weekly"), used("google", "hour")]))
+' 2>/dev/null)
+      IFS=$'\x1f' read -r cx g gg <<< "$row"
+    fi
+    [ -n "${cx:-}" ] && parts="Cx ${cx} %"
+    if [ -n "${g:-}" ]; then [ -n "$parts" ] && parts="${parts} · G ${g} %" || parts="G ${g} %"; fi
+    if [ -n "${gg:-}" ]; then [ -n "$parts" ] && parts="${parts} · Gg ${gg} %" || parts="Gg ${gg} %"; fi
+    [ -n "$parts" ] || return 0
+    printf '%s' "${C_LBL}L:${C_RST} ${C_VAL}${parts}${C_RST}"
+  }
   seg_duration() {
     case "${dur_ms:-null}" in null|''|*[!0-9.]*) return 0 ;; esac
     local d_int="${dur_ms%%.*}"; [ -z "$d_int" ] && return 0
@@ -321,6 +435,7 @@ except Exception:
         weekly) seg=$(seg_weekly) ;;
         cost) seg=$(seg_cost) ;;
         duration) seg=$(seg_duration) ;;
+        helpers) seg=$(seg_helpers) ;;
         *) seg="" ;;
       esac
       if [ -n "$seg" ]; then
@@ -331,9 +446,45 @@ except Exception:
     printf '%s' "$out"
   }
 
+  # T-136: seg_helpers is the first to go if a line is too wide (COLUMNS when
+  # known, else 160 chars — ticket rule; review round 1, 💭 7: Claude Code does
+  # not appear to export COLUMNS into the statusline process on this machine,
+  # so the 160-char fallback is the one that actually applies in practice —
+  # each line is still measured on its own, so a wide line1 never drops
+  # "helpers" out of line2 or vice versa). ANSI colour codes don't count
+  # toward width. Only the line that actually lists "helpers" is
+  # re-measured/rebuilt.
+  local sl_width_limit
+  case "${COLUMNS:-}" in ''|*[!0-9]*) sl_width_limit=160 ;; *) sl_width_limit="$COLUMNS" ;; esac
+  drop_helpers_if_wide() {
+    local names="$1" rendered="$2" stripped width
+    case "$names" in *helpers*) : ;; *) printf '%s' "$rendered"; return 0 ;; esac
+    stripped=$(printf '%s' "$rendered" | sed 's/\x1b\[[0-9;]*m//g')
+    # `export LC_ALL=C` (в шапке файла) делает bash-`${#stripped}` счётом
+    # БАЙТ, а не кодовых точек — бар/·/⎇ многобайтные, счёт байт занизил бы
+    # порог отсечения. UTF-8 continuation-байты (10xxxxxx, 0x80-0xBF) не
+    # считаем — так `wc -c` даёт число кодовых точек без завязки на locale.
+    width=$(printf '%s' "$stripped" | tr -d '\200-\277' | wc -c | tr -d '[:space:]')
+    case "$width" in ''|*[!0-9]*) width=${#stripped} ;; esac
+    if [ "$width" -gt "$sl_width_limit" ]; then
+      # Codex-препасс P3: прежний sed без /g снял бы только ПЕРВОЕ
+      # вхождение "helpers" — при пользовательском конфиге с повтором имени
+      # (или именем, где "helpers" — подстрока другого сегмента) второе
+      # осталось бы. awk по запятой-разделителю фильтрует ВСЕ вхождения и
+      # не зависит от позиции (начало/середина/конец списка).
+      local trimmed
+      trimmed=$(printf '%s' "$names" | awk -v RS=',' '$0!="helpers"{a[n++]=$0} END{for(i=0;i<n;i++){printf "%s%s", (i>0?",":""), a[i]}}')
+      build_line "$trimmed"
+    else
+      printf '%s' "$rendered"
+    fi
+  }
+
   local line1 line2
   line1=$(build_line "$cfg_l1")
   line2=$(build_line "$cfg_l2")
+  line1=$(drop_helpers_if_wide "$cfg_l1" "$line1")
+  line2=$(drop_helpers_if_wide "$cfg_l2" "$line2")
   [ -n "$line1" ] && printf '%s\n' "$line1"
   [ -n "$line2" ] && printf '%s\n' "$line2"
   [ "$ctx_ok" = 0 ] && return 0
