@@ -195,12 +195,13 @@ if [ "$(state_field "$home/.claude/context-state/s2.json" five_pct)" = "null" ];
 else
   fail "null limits" "state=$(cat "$home/.claude/context-state/s2.json" 2>/dev/null)"
 fi
-# budget_tokens in the project -> the status line shows k/400k (бюджет) and pct of budget.
+# budget_tokens in the project -> two indicators: window '300k/1.0M (30%)' + 'бюджет 75%/400k'; pct of budget in state.
 mkdir -p "$proj/.agents"; printf '%s' '{"budget_tokens":400000}' > "$proj/.agents/context-budget.json"
 sl_out=$(printf '{"session_id":"s3","context_window":{"used_percentage":30,"context_window_size":1000000,"total_input_tokens":300000},"cwd":"%s","workspace":{"current_dir":"%s"}}' "$proj" "$proj" \
   | HOME="$home" PF_STATUSLINE_CONFIG=/nonexistent-guard-cases-cfg.json CONTEXT_HOOKS_ORCA_STATUSLINE=/nonexistent-orca.sh "$BASH_BIN" "$STATUSLINE" 2>/dev/null)
-if printf '%s' "$sl_out" | grep -q '300k/400k (бюджет)' && printf '%s' "$sl_out" | grep -q '75%' && [ "$(state_field "$home/.claude/context-state/s3.json" pct)" = "75" ]; then
-  pass "budget_tokens 400000: line shows '300k/400k (бюджет)' + 75%, state pct=75 (parity with guard)"
+sl_plain=$(printf '%s' "$sl_out" | sed $'s/\033\[[0-9;]*m//g')
+if printf '%s' "$sl_plain" | grep -q '300k/1.0M (30%)' && printf '%s' "$sl_plain" | grep -q 'бюджет 75%/400k' && printf '%s' "$sl_out" | grep -q $'\033\[2m30%' && [ "$(state_field "$home/.claude/context-state/s3.json" pct)" = "75" ]; then
+  pass "budget_tokens 400000: line shows '300k/1.0M (30%) · бюджет 75%/400k', state pct=75 (parity with guard)"
 else
   fail "statusline budget rendering" "out=$sl_out state=$(cat "$home/.claude/context-state/s3.json" 2>/dev/null)"
 fi

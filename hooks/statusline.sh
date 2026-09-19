@@ -175,7 +175,7 @@ print("\x1f".join(re.sub(r"[\x00-\x1f\x7f]", " ", x) for x in row))' "$cfg_file"
   local SEP="${C_DIM}${cfg_sep}${C_RST}"
 
   # Числа контекста (валидность pct/window уже проверена выше; null → сегмент пуст)
-  local ctx_ok=1 pct_int=0 tokens_int=0 tokens_k=0 win_label="" filled=0 bar="" zone="" budget=""
+  local ctx_ok=1 pct_int=0 tokens_int=0 tokens_k=0 win_label="" filled=0 bar="" zone="" budget="" win_pct=0 budget_label=""
   if [ "${pct_raw:-null}" = "null" ] || [ "${window_raw:-null}" = "null" ]; then
     ctx_ok=0
   else
@@ -225,8 +225,9 @@ except Exception:
       fi
     fi
     # Budget mode (T-111): `budget_tokens` in the same file — a positive integer
-    # (digits only). If set, the percent and the bar are taken from the budget
-    # and the label reads "300k/400k (бюджет)". Validation is identical to
+    # (digits only). If set, the percent, the bar and the colour are taken from
+    # the budget and the line shows two indicators: "300k/1.0M (30%) · бюджет
+    # 75%/400k" (window percent dim, informational). Validation is identical to
     # context-guard.sh: anything else -> silently window mode.
     budget=""
     if [ -n "${cwd_in:-}" ] && [ -f "$cwd_in/.agents/context-budget.json" ] && [ -r "$cwd_in/.agents/context-budget.json" ]; then
@@ -244,9 +245,14 @@ except Exception:
       fi
       case "$brow" in ''|*[!0-9]*) : ;; *) [ "$brow" -ge 1 ] 2>/dev/null && budget="$brow" ;; esac
     fi
+    # Two indicators (owner decision 2026-09-19): the window percent stays visible next to
+    # the budget percent — "300k/1.0M (30%) · бюджет 75%/400k". Bar, colour and
+    # the state `pct` (guard parity) follow the budget; the window reading is
+    # informational only.
     if [ -n "$budget" ]; then
+      win_pct=$pct_int
       pct_int=$(( tokens_int * 100 / budget ))
-      win_label=$(awk -v w="$budget" 'BEGIN{ if (w>=1000000) printf "%.1fM", w/1000000; else printf "%dk", int(w/1000) }')" (бюджет)"
+      budget_label=$(awk -v w="$budget" 'BEGIN{ if (w>=1000000) printf "%.1fM", w/1000000; else printf "%dk", int(w/1000) }')
     fi
     filled=$(( pct_int * cfg_bw / 100 )); [ "$filled" -gt "$cfg_bw" ] && filled="$cfg_bw"; [ "$filled" -lt 0 ] && filled=0
     bar=$(PF_BF="$cfg_bf" PF_BE="$cfg_be" awk -v f="$filled" -v w="$cfg_bw" 'BEGIN{bf=ENVIRON["PF_BF"]; be=ENVIRON["PF_BE"]; for(i=1;i<=w;i++) printf "%s", (i<=f ? bf : be)}')
@@ -266,7 +272,14 @@ except Exception:
   # Виджеты. Каждый печатает свой текст или ничего (данных нет — сегмент исчезает).
   seg_model()   { [ -n "${model_name:-}" ] && printf '%s' "${C_LBL}Model:${C_RST} ${C_VAL}${model_name}${C_RST}"; }
   seg_effort()  { [ -n "${effort_lvl:-}" ] && printf '%s' "${C_LBL}Effort:${C_RST} ${C_VAL}${effort_lvl}${C_RST}"; }
-  seg_context() { [ "$ctx_ok" = 1 ] && printf '%s' "${C_LBL}Context:${C_RST} ${zone}[${bar}]${C_RST} ${tokens_k}k/${win_label} (${zone}${pct_int}%${C_RST})"; }
+  seg_context() {
+    [ "$ctx_ok" = 1 ] || return 0
+    if [ -n "$budget" ]; then
+      printf '%s' "${C_LBL}Context:${C_RST} ${zone}[${bar}]${C_RST} ${tokens_k}k/${win_label} (${C_DIM}${win_pct}%${C_RST}) · бюджет ${zone}${pct_int}%${C_RST}/${budget_label}"
+    else
+      printf '%s' "${C_LBL}Context:${C_RST} ${zone}[${bar}]${C_RST} ${tokens_k}k/${win_label} (${zone}${pct_int}%${C_RST})"
+    fi
+  }
   seg_branch()  { [ -n "$branch" ] && printf '%s' "${C_YLW}⎇ ${branch}${C_RST}(${C_GRN}+${lines_add}${C_RST},${C_RED}-${lines_del}${C_RST})"; }
   seg_session() {
     [ "${five_pct:-null}" = "null" ] && return 0
