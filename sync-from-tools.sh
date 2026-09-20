@@ -9,6 +9,11 @@ TOOLS="${1:-$HOME/Проекты ai/_tools}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
 [ -d "$TOOLS/skill-library/skills/pf-handoff" ] || { echo "ОШИБКА: не найден канон в $TOOLS" >&2; exit 2; }
+# evals/ (T-145, SPEC-plugin-evals p. 3): the plugin's eval suite for
+# `claude plugin eval` — canon skill-library/evals/pf-handoff/ lands here as
+# evals/ (cases + README). Fail closed on the source before the first write.
+EVALS_SRC="$TOOLS/skill-library/evals/pf-handoff"
+[ -f "$EVALS_SRC/README.md" ] || { echo "ОШИБКА: не найден $EVALS_SRC/README.md" >&2; exit 2; }
 
 rsync -a --delete "$TOOLS/skill-library/skills/pf-handoff/" "$HERE/skills/pf-handoff/"
 rsync -a --delete "$TOOLS/skill-library/skills/pf-resume/"  "$HERE/skills/pf-resume/"
@@ -108,6 +113,12 @@ if [ "$tp_diff_markers" != 2 ] || ! grep -qxF "$NEW_HOOKS_LINE" "$TP_DST"; then
   diff "$TP_SRC" "$TP_DST" >&2 || true
   exit 3
 fi
+
+# evals/ — rsync with --delete so a case removed from canon disappears here
+# too; results/ (claude plugin eval output, gitignored) is excluded, so it is
+# neither copied nor swept.
+mkdir -p "$HERE/evals"
+rsync -a --delete --exclude='results/' "$EVALS_SRC/" "$HERE/evals/"
 
 # tests/claims-check-probes.sh (T-030) — батарея скрипта заявок. Приём тот же,
 # что у threshold-parity.sh выше: канон лежит в skill-library/tests/ (самотесты
