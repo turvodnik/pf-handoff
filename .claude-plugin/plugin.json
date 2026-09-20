@@ -1,0 +1,10 @@
+{
+  "name": "pf-handoff",
+  "version": "1.10.0-dev",
+  "description": "Context budget and session continuity for Claude Code: HANDOFF checkpoints, resume, statusline.",
+  "author": {
+    "name": "Pifagor Studio"
+  },
+  "license": "MIT",
+  "keywords": ["context-budget", "session-continuity", "handoff", "statusline"]
+}

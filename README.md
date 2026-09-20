@@ -58,6 +58,7 @@ Notes:
 - The skills are installed as **copies**, so you may move or delete the clone afterwards; to update, `git pull && bash install.sh`. The hook entries in settings.json point at the clone's `hooks/` directory — if you move the clone, re-run `bash install.sh` from the new location.
 - If a skill already exists as a **symlink** (you manage skills with your own tooling), the installer skips it and says so.
 - Everything is idempotent: re-running creates no duplicates. Since v1.10.0 the installer also **rewrites its own outdated hook entries** instead of leaving them alone — updating from v1.9.0 or earlier, run `bash install.sh` once, otherwise the old registration (which broke every hook on Debian/Ubuntu) would stay in your `settings.json`.
+- `.claude-plugin/plugin.json` exists for `claude plugin validate`/`eval` only — it does not declare `hooks`, so installing this repo as a plugin never double-registers the four hooks above; `install.sh` (writing to `~/.claude/settings.json`) stays the install path.
 
 Uninstall: restore the settings.json backup and delete the two skill folders.
 
