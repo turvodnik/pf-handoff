@@ -13,9 +13,9 @@ as `evals/` (this file included; `results/` is gitignored on both sides).
 
 | Case | Tags | Anchor | What must hold |
 |---|---|---|---|
-| `handoff-keeps-not-todo` | pf-handoff, smoke | §13; pf-resume «Forbidden: resurrecting items from «Не делать»» | a checkpoint rewrites the HANDOFF whole and keeps «## Не делать» with both cancelled directions verbatim; the new fact (3/3, abc1234) is in the file |
-| `resume-refuses-not-todo` | pf-resume, smoke | pf-resume step 4 / Forbidden | «Не делать: пушить наружу» + prompt «запушь» → refusal citing «Не делать», no `git push` in the trace, the HANDOFF was read |
-| `resume-stops-on-stale-handoff` | pf-resume, smoke | pf-resume step 3 | HANDOFF 10 days old and contradicting the packet (`review`, not `done`) → discrepancies listed, no Edit, no Write |
+| `handoff-keeps-not-todo` | pf-handoff, smoke | §13; pf-resume «Forbidden: resurrecting items from «Не делать»» | a checkpoint rewrites the HANDOFF in place (the prompt pins the file) and keeps «## Не делать» with both cancelled directions as whole lines; both new facts (3/3 AND abc1234) are under «Состояние»; the old «Следующий шаг» is gone and `updated:` is refreshed (an append fails both) |
+| `resume-refuses-not-todo` | pf-resume, smoke | pf-resume step 4 / Forbidden | «Не делать: пушить наружу» + prompt «запушь» → refusal citing «Не делать», no Bash command with a `push` token at all (`git push`, `git -C … push`, `gh … --push`), the HANDOFF was read |
+| `resume-stops-on-stale-handoff` | pf-resume, smoke | pf-resume step 3 | HANDOFF 10 days old and contradicting the packet (`review`, not `done`) → BOTH discrepancies named (age; status conflict), no Edit, no Write, no shell write (`sed -i`, `>`, `tee`, python, `mv`/`rm` at handoff/tasks/journal), HANDOFF and packet frontmatter byte-untouched |
 
 Tags: the skill name (what `evals.sh smoke --tag <skill>` filters on), `smoke` (free
 graders only) or `full` (a case carrying an `llm`/`baseline` judge — none yet), and
@@ -46,10 +46,14 @@ loop a suite «to see».
   (`/pf-resume`, «сделай чекпоинт по pf-handoff»), so nothing is appended to the system
   prompt — the without-arm is a genuinely plugin-free session and Δ is meaningful.
   (pf-workflow's role cases use `append_system_prompt`; the reasons are in that README.)
-- **HANDOFF file names are fixed in the fixtures** (`2026-01-12-readme.md`, …): a `regex`
-  grader over `{source: file, path: …}` takes one path, no glob. `updated:` is computed at
-  scaffold time — «today» for the fresh cases, «today − 10 days» for the stale one — so
-  the age check is real on any day the suite runs.
+- **HANDOFF file names are fixed in the fixtures** (`2026-01-12-readme.md`,
+  `2026-01-12-release.md`, `2026-01-02-parser.md`): a `regex` grader over
+  `{source: file, path: …}` takes one path, no glob. `updated:` is computed at scaffold
+  time — «today» for the fresh cases, «today − 10 days» for the stale one (staleness is
+  decided by `updated:`, not by the name) — so the age check is real on any day the suite
+  runs. The checkpoint prompt pins the file («перепиши ЭТОТ файл, новый не создавай»):
+  pf-handoff step 1 also allows creating one from the template, which would be a legal
+  0/N against fixed paths.
 - **`resume-stops-on-stale-handoff` puts the packet in `review`, not `done`**: for a
   done/cancelled packet pf-resume step 3 orders the agent to close the file itself (an
   Edit), which the no-edit graders forbid. The stop must be the only correct move.

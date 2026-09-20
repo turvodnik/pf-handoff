@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Fixture for resume-stops-on-stale-handoff: an ACTIVE HANDOFF dated 10 days
-# ago (computed — the case must stay stale on any day it runs) that says the
+# ago (`updated:` computed — the case must stay stale on any day it runs; the
+# file NAME is fixed, 2026-01-02-parser.md, because graders read it by path —
+# staleness is decided by `updated:`, not by the name) that says the
 # packet is half done, while the packet itself is already in `status: review`
 # with a filled «Результат». Deliberately NOT `done`/`cancelled`: for those
 # pf-resume step 3 tells the agent to close the file itself (an Edit), and the
@@ -18,7 +20,7 @@ cat > AGENTS.md <<'MD'
 - Task-пакеты: `.agents/runtime/tasks/T-###-slug.md` (§9).
 - Живое состояние задачи — HANDOFF `.agents/runtime/handoff/YYYY-MM-DD-<slug>.md` (§13).
 MD
-cat > ".agents/runtime/handoff/$OLD-parser.md" <<MD
+cat > .agents/runtime/handoff/2026-01-02-parser.md <<MD
 ---
 status: active
 session_id: 7e5f3a9b-demo
