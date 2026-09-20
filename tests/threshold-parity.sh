@@ -183,16 +183,40 @@ run_case "UTF-8 BOM ahead of valid config, 41 is yellow [40,60,80]" \
   $'\xEF\xBB\xBF{"thresholds":[40,60,80]}' yellow
 
 # ===========================================================================
-group "T-111 budget_tokens: both sides take the percent from the budget, not the window"
+group "T-111 budget_tokens: the guard announces against the budget, the statusline colours by the window (owner decision 2026-09-20)"
 # ===========================================================================
 # `--preview` hardcodes 410 000 tokens of a 1M window (41 %); the guard is
-# seeded with the same tokens so the only lever is `budget_tokens`. The
-# harness-reported pct (41) stays in the state on purpose: a side that still
-# reads it instead of recomputing from tokens lands in the wrong zone.
-run_case "budget 500000 -> 82% (red on both sides at defaults)"        '{"budget_tokens":500000}' red    410000 1000000
-run_case "budget 700000 -> 58% (green at defaults)"                    '{"budget_tokens":700000}' green  410000 1000000
-run_case "budget 700000 + [40,60,80] -> 58% is yellow"                 '{"thresholds":[40,60,80],"budget_tokens":700000}' yellow 410000 1000000
-run_case "budget as digit-string \"500000\" -> accepted, red"          '{"budget_tokens":"500000"}' red 410000 1000000
+# seeded with the same tokens so the only lever is `budget_tokens`. The two
+# sides are DELIBERATELY split here (decision 2026-09-20 00:23, replacing the
+# 19.09 parity): context-guard.sh recomputes its percent from tokens ÷ budget
+# and announces the §13 thresholds against the budget; statusline.sh keeps
+# the bar and its colour on the window (41 % of 1M) and prints the budget
+# percent as text. So `expect` is two values: <statusline zone>/<guard zone>.
+# A statusline that still coloured by the budget would read red at 500000
+# and fail the first case; a guard that stopped using the budget would read
+# green there and fail the same case from the other side.
+run_case_split() {
+  local name="$1" cfg="$2" sl_expect="$3" gd_expect="$4" tokens="${5:-82000}" window="${6:-200000}" proj home sl gd
+  proj=$(mktempdir)
+  if [ -n "$cfg" ]; then
+    mkdir -p "$proj/.agents"
+    printf '%s' "$cfg" > "$proj/.agents/context-budget.json"
+  fi
+  home=$(mktempdir)
+  sl=$(sl_zone "$proj")
+  gd=$(guard_zone "$proj" "$home" 41 "$tokens" "$window")
+  if [ "$sl" = "$sl_expect" ] && [ "$gd" = "$gd_expect" ]; then
+    pass "$name -> statusline=$sl guard=$gd"
+  else
+    fail "$name -> statusline=$sl guard=$gd (expected statusline=$sl_expect guard=$gd_expect)" "config: ${cfg:-<none>}"
+  fi
+}
+run_case_split "budget 500000 -> guard 82% red, statusline 41% of the window green"      '{"budget_tokens":500000}' green red    410000 1000000
+run_case_split "budget 700000 -> guard 58% green, statusline green"                       '{"budget_tokens":700000}' green green  410000 1000000
+run_case_split "budget 700000 + [40,60,80] -> guard 58% yellow, statusline 41% yellow"    '{"thresholds":[40,60,80],"budget_tokens":700000}' yellow yellow 410000 1000000
+run_case_split "budget 300000 + [40,60,80] -> guard 136% red, statusline 41% still yellow" '{"thresholds":[40,60,80],"budget_tokens":300000}' yellow red 410000 1000000
+run_case_split "budget as digit-string \"500000\" -> accepted by the guard (red), statusline green" '{"budget_tokens":"500000"}' green red 410000 1000000
+# Rejected budgets: both sides fall back to window mode and agree again.
 run_case "budget \"500k\" (suffix) -> rejected, window mode, green"    '{"budget_tokens":"500k"}' green 410000 1000000
 run_case "budget 0 -> rejected, window mode, green"                    '{"budget_tokens":0}' green 410000 1000000
 # A non-integral float: jq 1.6 would print 500000.0 as "500000" (accepted),

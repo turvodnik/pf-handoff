@@ -195,15 +195,30 @@ if [ "$(state_field "$home/.claude/context-state/s2.json" five_pct)" = "null" ];
 else
   fail "null limits" "state=$(cat "$home/.claude/context-state/s2.json" 2>/dev/null)"
 fi
-# budget_tokens in the project -> two indicators: window '300k/1.0M (30%)' + 'бюджет 75%/400k'; pct of budget in state.
+# budget_tokens in the project -> two indicators: window '300k/1.0M (30%)' + 'бюджет 75%/400k'.
+# Owner decision 2026-09-20 00:23 (replaces 19.09): the bar, its colour and the
+# state `pct` follow the WINDOW (30 % -> green at the default 60/80), the budget
+# percent is plain (dim) text — the guard alone keeps announcing against the
+# budget (it recomputes from tokens; see context-guard.sh «Budget mode»).
 mkdir -p "$proj/.agents"; printf '%s' '{"budget_tokens":400000}' > "$proj/.agents/context-budget.json"
 sl_out=$(printf '{"session_id":"s3","context_window":{"used_percentage":30,"context_window_size":1000000,"total_input_tokens":300000},"cwd":"%s","workspace":{"current_dir":"%s"}}' "$proj" "$proj" \
   | HOME="$home" PF_STATUSLINE_CONFIG=/nonexistent-guard-cases-cfg.json CONTEXT_HOOKS_ORCA_STATUSLINE=/nonexistent-orca.sh "$BASH_BIN" "$STATUSLINE" 2>/dev/null)
 sl_plain=$(printf '%s' "$sl_out" | sed $'s/\033\[[0-9;]*m//g')
-if printf '%s' "$sl_plain" | grep -q '300k/1.0M (30%)' && printf '%s' "$sl_plain" | grep -q 'бюджет 75%/400k' && printf '%s' "$sl_out" | grep -q $'\033\[2m30%' && [ "$(state_field "$home/.claude/context-state/s3.json" pct)" = "75" ]; then
-  pass "budget_tokens 400000: line shows '300k/1.0M (30%) · бюджет 75%/400k', state pct=75 (parity with guard)"
+if printf '%s' "$sl_plain" | grep -q '300k/1.0M (30%) · бюджет 75%/400k' && printf '%s' "$sl_out" | grep -q $'\033\[32m30%' && ! printf '%s' "$sl_out" | grep -q $'\033\[3[13]m' && [ "$(state_field "$home/.claude/context-state/s3.json" pct)" = "30" ]; then
+  pass "budget_tokens 400000: line shows '300k/1.0M (30%) · бюджет 75%/400k', window 30% green, budget as text, state pct=30 (window)"
 else
   fail "statusline budget rendering" "out=$sl_out state=$(cat "$home/.claude/context-state/s3.json" 2>/dev/null)"
+fi
+# The same 300k against a 200k budget (150 %): the window bar stays green, the
+# budget text says 150% — the bar never reddens from the budget alone.
+printf '%s' '{"budget_tokens":200000}' > "$proj/.agents/context-budget.json"
+sl_out=$(printf '{"session_id":"s3b","context_window":{"used_percentage":30,"context_window_size":1000000,"total_input_tokens":300000},"cwd":"%s","workspace":{"current_dir":"%s"}}' "$proj" "$proj" \
+  | HOME="$home" PF_STATUSLINE_CONFIG=/nonexistent-guard-cases-cfg.json CONTEXT_HOOKS_ORCA_STATUSLINE=/nonexistent-orca.sh "$BASH_BIN" "$STATUSLINE" 2>/dev/null)
+sl_plain=$(printf '%s' "$sl_out" | sed $'s/\033\[[0-9;]*m//g')
+if printf '%s' "$sl_plain" | grep -q 'бюджет 150%/200k' && printf '%s' "$sl_out" | grep -q $'\033\[32m30%' && ! printf '%s' "$sl_out" | grep -q $'\033\[31m'; then
+  pass "budget_tokens 200000 (150 % spent): bar/colour still from the window (green 30%), 'бюджет 150%/200k' as text"
+else
+  fail "budget overrun must not colour the window bar" "out=$sl_out"
 fi
 
 # ===========================================================================

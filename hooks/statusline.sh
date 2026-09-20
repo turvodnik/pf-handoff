@@ -80,6 +80,78 @@ call_limits_json_with_watchdog() {
   printf '%s' "$out"
 }
 
+# spawn_limits_refresh SCRIPT CACHE_DIR CACHE_FILE — refresh the cache in the
+# BACKGROUND (owner decision 2026-09-20, T-134 🟡(к)/T-136): on a machine
+# without Orca a cold `limits.sh --json` (codex app-server poll ≈ 1.1 s) never
+# fits the 1 s watchdog, so the segment could never appear; the detached call
+# below runs without that watchdog and leaves the cache for the NEXT render.
+# The render never waits for it. Guards: one refresh at a time (a lock
+# directory — mkdir is atomic on bash 3.2, no O_EXCL needed; a lock older
+# than 120 s is an orphan of a killed refresh and is reclaimed), the same
+# rc/validity gate as the synchronous path (rc != 0 or non-JSON → the cache
+# is left untouched), stdio closed so the statusline's own command
+# substitution is never held open (round-1 🔴 1 lesson), and any failure
+# here is silent: this helper can never change the hook's exit code. A
+# failed refresh (rc != 0 / non-JSON) leaves a `.refresh.fail` stamp and no
+# new refresh starts for 60 s (Codex P2: a permanently broken script must
+# not be re-spawned on every render); a live lock is also what the cold
+# path (no cache yet) checks before paying its synchronous attempt.
+limits_refresh_running() {
+  # limits_refresh_running CACHE_FILE — 0 when a refresh lock exists and is
+  # younger than 120 s (an older one is an orphan and does not count).
+  local lock="$1.refresh.lock" lmtime now
+  [ -d "$lock" ] || return 1
+  lmtime=$(stat -f %m "$lock" 2>/dev/null) || lmtime=""
+  case "$lmtime" in ''|*[!0-9]*) lmtime=$(stat -c %Y "$lock" 2>/dev/null) || lmtime="" ;; esac
+  case "$lmtime" in ''|*[!0-9]*) lmtime=0 ;; esac
+  now=$(date +%s)
+  [ $(( now - lmtime )) -lt 120 ]
+}
+spawn_limits_refresh() {
+  local script="$1" cache_dir="$2" cache_file="$3" lock fail now lmtime fmtime
+  lock="$cache_file.refresh.lock"
+  fail="$cache_file.refresh.fail"
+  mkdir -p "$cache_dir" 2>/dev/null || return 0
+  if [ -f "$fail" ]; then
+    fmtime=$(stat -f %m "$fail" 2>/dev/null) || fmtime=""
+    case "$fmtime" in ''|*[!0-9]*) fmtime=$(stat -c %Y "$fail" 2>/dev/null) || fmtime="" ;; esac
+    case "$fmtime" in ''|*[!0-9]*) fmtime=0 ;; esac
+    now=$(date +%s)
+    [ $(( now - fmtime )) -ge 60 ] || return 0      # back-off after a failed refresh
+  fi
+  if ! mkdir "$lock" 2>/dev/null; then
+    lmtime=$(stat -f %m "$lock" 2>/dev/null) || lmtime=""
+    case "$lmtime" in ''|*[!0-9]*) lmtime=$(stat -c %Y "$lock" 2>/dev/null) || lmtime="" ;; esac
+    case "$lmtime" in ''|*[!0-9]*) lmtime=0 ;; esac
+    now=$(date +%s)
+    [ $(( now - lmtime )) -ge 120 ] || return 0      # a live refresh is running — never a second one
+    rmdir "$lock" 2>/dev/null; mkdir "$lock" 2>/dev/null || return 0
+  fi
+  (
+    # No EXIT trap here: under /bin/bash 3.2 a backgrounded subshell that
+    # leaves through `exit` skips it (seen live 2026-09-20: the lock stayed
+    # behind after a failed refresh) — the lock is released unconditionally
+    # on the single path out of this block instead.
+    if limits_refresh_once "$script" "$cache_file"; then rm -f "$fail" 2>/dev/null; else : > "$fail" 2>/dev/null; fi
+    rmdir "$lock" 2>/dev/null
+  ) >/dev/null 2>&1 </dev/null &
+  return 0
+}
+
+# limits_refresh_once SCRIPT CACHE_FILE — one `--json` call, the same
+# rc/validity gate as the synchronous path; 0 = the cache was rewritten.
+limits_refresh_once() {
+  local script="$1" cache_file="$2" bg_out bg_rc
+  bg_out=$(PF_LIMITS_BG=1 "$script" --json 2>/dev/null); bg_rc=$?
+  [ "$bg_rc" -eq 0 ] && [ -n "$bg_out" ] || return 1
+  if [ "${has_jq:-0}" = 1 ]; then
+    printf '%s' "$bg_out" | jq -e . >/dev/null 2>&1 || return 1
+  else
+    printf '%s' "$bg_out" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1 || return 1
+  fi
+  printf '%s' "$bg_out" > "$cache_file.tmp.bg.$$" 2>/dev/null && mv -f "$cache_file.tmp.bg.$$" "$cache_file" 2>/dev/null
+}
+
 # get_limits_json — `limits.sh --json`, cached PF_EFFECTIVE_HOME/.claude/context-state/
 # limits-line.txt for 60 s (statusline runs every turn; a live `limits.sh --json`
 # call measured ~167-660 ms on this machine, above the 150 ms budget — see the
@@ -87,7 +159,10 @@ call_limits_json_with_watchdog() {
 # JSON (review round 1, 💭 5 — a non-JSON answer, e.g. a stray "Лимиты:
 # неизвестно" line, would otherwise sit in the cache for 60 s hiding a
 # segment that the very next call could have filled) -> nothing printed,
-# cache left untouched.
+# cache left untouched. A cache older than 60 s is served AS IS and refreshed
+# in the background (spawn_limits_refresh); only a missing cache pays the
+# synchronous 1 s attempt, and when that attempt times out the same
+# background refresh warms the cache for the next render.
 get_limits_json() {
   local script cache_dir cache_file now mtime out
   script=$(resolve_limits_script)
@@ -95,16 +170,21 @@ get_limits_json() {
   cache_dir="$PF_EFFECTIVE_HOME/.claude/context-state"
   cache_file="$cache_dir/limits-line.txt"
   now=$(date +%s)
-  if [ -f "$cache_file" ]; then
+  if [ -f "$cache_file" ] && [ -s "$cache_file" ]; then
     mtime=$(stat -f %m "$cache_file" 2>/dev/null) || mtime=""
     case "$mtime" in ''|*[!0-9]*) mtime=$(stat -c %Y "$cache_file" 2>/dev/null) || mtime="" ;; esac
     case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
-    if [ $(( now - mtime )) -lt 60 ] && [ -s "$cache_file" ]; then
-      cat "$cache_file" 2>/dev/null
-      return 0
+    if [ $(( now - mtime )) -ge 60 ]; then
+      spawn_limits_refresh "$script" "$cache_dir" "$cache_file"
     fi
+    cat "$cache_file" 2>/dev/null
+    return 0
   fi
-  out=$(call_limits_json_with_watchdog "$script") || return 1
+  # Cold path (no cache yet): a refresh already running will fill the cache
+  # in a moment — do not pay a second synchronous attempt on top of it
+  # (Codex P2: parallel cold renders duplicated the expensive call).
+  limits_refresh_running "$cache_file" && return 1
+  out=$(call_limits_json_with_watchdog "$script") || { spawn_limits_refresh "$script" "$cache_dir" "$cache_file"; return 1; }
   [ -n "$out" ] || return 1
   if [ "$has_jq" = 1 ]; then
     printf '%s' "$out" | jq -e . >/dev/null 2>&1 || return 1
@@ -252,7 +332,7 @@ print("\x1f".join(re.sub(r"[\x00-\x1f\x7f]", " ", x) for x in row))' "$cfg_file"
   local SEP="${C_DIM}${cfg_sep}${C_RST}"
 
   # Числа контекста (валидность pct/window уже проверена выше; null → сегмент пуст)
-  local ctx_ok=1 pct_int=0 tokens_int=0 tokens_k=0 win_label="" filled=0 bar="" zone="" budget="" win_pct=0 budget_label=""
+  local ctx_ok=1 pct_int=0 tokens_int=0 tokens_k=0 win_label="" filled=0 bar="" zone="" budget="" budget_pct=0 budget_label=""
   if [ "${pct_raw:-null}" = "null" ] || [ "${window_raw:-null}" = "null" ]; then
     ctx_ok=0
   else
@@ -301,11 +381,16 @@ except Exception:
         esac
       fi
     fi
-    # Budget mode (T-111): `budget_tokens` in the same file — a positive integer
-    # (digits only). If set, the percent, the bar and the colour are taken from
-    # the budget and the line shows two indicators: "300k/1.0M (30%) · бюджет
-    # 75%/400k" (window percent dim, informational). Validation is identical to
-    # context-guard.sh: anything else -> silently window mode.
+    # Budget mode (T-111; owner decision 2026-09-20 00:23 replaces 19.09):
+    # `budget_tokens` in the same file — a positive integer (digits only). If
+    # set, the line shows two indicators: "300k/1.0M (30%) · бюджет 75%/400k".
+    # The bar, its colour and the state `pct` follow the CONTEXT WINDOW (the
+    # physical limit the harness reports); the budget percent is plain text
+    # next to it — context-guard.sh keeps announcing its thresholds against
+    # the budget (it recomputes from the token count itself), so the two
+    # sides deliberately differ in a budgeted project (threshold-parity.sh
+    # asserts that split). Validation is identical to context-guard.sh:
+    # anything else -> silently window mode.
     budget=""
     if [ -n "${cwd_in:-}" ] && [ -f "$cwd_in/.agents/context-budget.json" ] && [ -r "$cwd_in/.agents/context-budget.json" ]; then
       local brow=""
@@ -322,13 +407,11 @@ except Exception:
       fi
       case "$brow" in ''|*[!0-9]*) : ;; *) [ "$brow" -ge 1 ] 2>/dev/null && budget="$brow" ;; esac
     fi
-    # Two indicators (owner decision 2026-09-19): the window percent stays visible next to
-    # the budget percent — "300k/1.0M (30%) · бюджет 75%/400k". Bar, colour and
-    # the state `pct` (guard parity) follow the budget; the window reading is
-    # informational only.
+    # Two indicators: the window percent drives bar/colour/state `pct`; the
+    # budget percent is text only (owner decision 2026-09-20 00:23 — the bar
+    # must show the real window, the budget is a planning number).
     if [ -n "$budget" ]; then
-      win_pct=$pct_int
-      pct_int=$(( tokens_int * 100 / budget ))
+      budget_pct=$(( tokens_int * 100 / budget ))
       budget_label=$(awk -v w="$budget" 'BEGIN{ if (w>=1000000) printf "%.1fM", w/1000000; else printf "%dk", int(w/1000) }')
     fi
     filled=$(( pct_int * cfg_bw / 100 )); [ "$filled" -gt "$cfg_bw" ] && filled="$cfg_bw"; [ "$filled" -lt 0 ] && filled=0
@@ -352,7 +435,7 @@ except Exception:
   seg_context() {
     [ "$ctx_ok" = 1 ] || return 0
     if [ -n "$budget" ]; then
-      printf '%s' "${C_LBL}Context:${C_RST} ${zone}[${bar}]${C_RST} ${tokens_k}k/${win_label} (${C_DIM}${win_pct}%${C_RST}) · бюджет ${zone}${pct_int}%${C_RST}/${budget_label}"
+      printf '%s' "${C_LBL}Context:${C_RST} ${zone}[${bar}]${C_RST} ${tokens_k}k/${win_label} (${zone}${pct_int}%${C_RST}) ${C_DIM}· бюджет ${budget_pct}%/${budget_label}${C_RST}"
     else
       printf '%s' "${C_LBL}Context:${C_RST} ${zone}[${bar}]${C_RST} ${tokens_k}k/${win_label} (${zone}${pct_int}%${C_RST})"
     fi
