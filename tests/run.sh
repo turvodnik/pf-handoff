@@ -157,6 +157,49 @@ else
 fi
 
 # ===========================================================================
+group "guard-cases.sh (T-111/T-031): budget_tokens, rate-limit announcements, advisor spike, autocheckpoint"
+# ===========================================================================
+gc_out=$("$BASH_BIN" "$TESTS_DIR/guard-cases.sh" 2>&1); gc_rc=$?
+echo "$gc_out" | tail -4
+if [ "$gc_rc" = 0 ] && printf '%s' "$gc_out" | grep -q '^RESULT: GREEN$'; then
+  pass "guard-cases.sh: RESULT GREEN"
+else
+  fail "guard-cases.sh: not green (rc=$gc_rc)" "$(printf '%s' "$gc_out" | grep '^FAIL' | head -5)"
+fi
+
+# ===========================================================================
+group "limits-hooks.sh (T-136): SessionStart «Лимиты:» line, statusline L: segment, cache TTL, rc gate"
+# ===========================================================================
+lh_tests="$TESTS_DIR/limits-hooks.sh"
+if [ ! -f "$lh_tests" ]; then
+  fail "limits-hooks.sh missing — the limits line/segment would ship untested (sync-from-tools.sh carries it since the 2026-09-20 fix pass)"
+else
+  lh_out=$("$BASH_BIN" "$lh_tests" 2>&1); lh_rc=$?
+  echo "$lh_out" | tail -4
+  if [ "$lh_rc" = 0 ] && printf '%s' "$lh_out" | grep -q '^RESULT: GREEN$'; then
+    pass "limits-hooks.sh: RESULT GREEN"
+  else
+    fail "limits-hooks.sh: not green (rc=$lh_rc)" "$(printf '%s' "$lh_out" | grep '^FAIL' | head -5)"
+  fi
+fi
+
+# ===========================================================================
+group "pf-resume-deferred.sh (T-140): deferred plan + 5h pause decision table against HANDOFF fixtures"
+# ===========================================================================
+pr_tests="$TESTS_DIR/pf-resume-deferred.sh"
+if [ ! -f "$pr_tests" ]; then
+  fail "pf-resume-deferred.sh missing — pf-resume step 2a/2b would ship untested"
+else
+  pr_out=$("$BASH_BIN" "$pr_tests" 2>&1); pr_rc=$?
+  echo "$pr_out" | tail -2
+  if [ "$pr_rc" = 0 ] && printf '%s' "$pr_out" | grep -q 'FAIL: 0$'; then
+    pass "pf-resume-deferred.sh: $(printf '%s' "$pr_out" | grep '^PASS:' | tail -1)"
+  else
+    fail "pf-resume-deferred.sh: not green (rc=$pr_rc)" "$(printf '%s' "$pr_out" | grep '^FAIL' | head -5)"
+  fi
+fi
+
+# ===========================================================================
 group "claims-check-probes.sh (T-030): write-claim matching, hostile battery"
 # ===========================================================================
 cc_probes="$TESTS_DIR/claims-check-probes.sh"

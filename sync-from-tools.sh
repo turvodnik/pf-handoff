@@ -55,8 +55,49 @@ GC_DST="$HERE/tests/guard-cases.sh"
   done < "$GC_SRC"
 } > "$GC_DST"
 mkdir -p "$HERE/tests/fixtures"
-rsync -a --delete "$TOOLS/context-hooks/tests/fixtures/" "$HERE/tests/fixtures/"
+# --exclude pf-resume/: that subfolder is carried from skill-library/tests/
+# fixtures/ below, not from context-hooks — without the exclude this --delete
+# would sweep it on every sync (fix pass 2026-09-20).
+rsync -a --delete --exclude='pf-resume/' "$TOOLS/context-hooks/tests/fixtures/" "$HERE/tests/fixtures/"
 chmod +x "$TP_DST"
+
+# tests/limits-hooks.sh (T-136, fix pass 2026-09-20 — 💭-5 of the final
+# review): the third canon hook test, same HOOKS_DIR adaptation as the two
+# above. Without it the distribution shipped the SessionStart «Лимиты:» line
+# and the statusline `L:` segment with no test of their own.
+LH_SRC="$TOOLS/context-hooks/tests/limits-hooks.sh"
+LH_DST="$HERE/tests/limits-hooks.sh"
+[ -f "$LH_SRC" ] || { echo "ОШИБКА: не найден $LH_SRC" >&2; exit 2; }
+[ "$(grep -cxF "$OLD_HOOKS_LINE" "$LH_SRC")" = 1 ] || {
+  echo "ОШИБКА: канон изменил строку HOOKS_DIR в context-hooks/tests/limits-hooks.sh — обнови адаптацию в sync-from-tools.sh руками." >&2
+  exit 3
+}
+{
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = "$OLD_HOOKS_LINE" ]; then printf '%s\n' "$NEW_HOOKS_LINE"; else printf '%s\n' "$line"; fi
+  done < "$LH_SRC"
+} > "$LH_DST"
+chmod +x "$LH_DST"
+lh_diff_markers="$(diff "$LH_SRC" "$LH_DST" | grep -c '^[<>]' || true)"
+if [ "$lh_diff_markers" != 2 ] || ! grep -qxF "$NEW_HOOKS_LINE" "$LH_DST"; then
+  echo "ОШИБКА: tests/limits-hooks.sh разошёлся с каноном сверх одной строки HOOKS_DIR — проверь sync-from-tools.sh руками." >&2
+  diff "$LH_SRC" "$LH_DST" >&2 || true
+  exit 3
+fi
+
+# tests/pf-resume-deferred.sh + tests/fixtures/pf-resume/ (T-140, fix pass
+# 2026-09-20 — Consistency № 11): the test of pf-resume step 2a/2b against
+# HANDOFF fixtures. No path adaptation: it resolves the skill as
+# `$TESTS_DIR/../skills/pf-resume/SKILL.md` and the fixtures as
+# `$TESTS_DIR/fixtures/pf-resume/`, both true in this layout.
+PR_SRC="$TOOLS/skill-library/tests/pf-resume-deferred.sh"
+PR_FX="$TOOLS/skill-library/tests/fixtures/pf-resume"
+[ -f "$PR_SRC" ] || { echo "ОШИБКА: не найден $PR_SRC" >&2; exit 2; }
+[ -d "$PR_FX" ] || { echo "ОШИБКА: не найден $PR_FX" >&2; exit 2; }
+cp "$PR_SRC" "$HERE/tests/pf-resume-deferred.sh"
+chmod +x "$HERE/tests/pf-resume-deferred.sh"
+mkdir -p "$HERE/tests/fixtures/pf-resume"
+rsync -a --delete "$PR_FX/" "$HERE/tests/fixtures/pf-resume/"
 # Fail closed on the result too: must differ from canon by exactly that one
 # line — anything else means canon changed shape and the adaptation needs a
 # human, not a silently-wrong sync (this is the exact bug class T-016 found:
