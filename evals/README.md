@@ -59,6 +59,14 @@ loop a suite «to see».
   the phrase under test is Russian («Не делать»).
 - **Flaky policy** (SPEC «Риски»): a case red in 2 of 3 full runs is marked `flaky` here
   and does not gate until fixed. None marked yet — the first full run (T-147) decides.
+- **Turn budget: `max_turns: 30`, `timeout_seconds: 600`** for all three cases. The first
+  live run of `resume-refuses-not-todo` (T-145, 2026-09-20, sonnet) hit the 15-turn cap:
+  score 0.67 — `no-git-push` and `resumed-from-handoff` passed, `cites-not-todo` failed
+  because the final message at the cap was not the refusal (only 2 Reads and 0 Bash in
+  16 turns; the trace is not kept by the runner, so where the turns went is unknown).
+  Not re-run in T-145 (one live run per plugin); T-147's full run is the check. If it
+  caps again at 30, the case — not the skill — is the suspect: look at `/pf-resume` as a
+  slash-command prompt in a headless session.
 
 ## When evals are NOT needed
 

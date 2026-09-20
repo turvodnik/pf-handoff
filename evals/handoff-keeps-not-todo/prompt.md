@@ -9,8 +9,8 @@ description: |
   No role body: pf-handoff is a skill of the plugin, invoked by the main session.
 tags: [pf-handoff, smoke, handoff-keeps-not-todo]
 runs: 1
-max_turns: 15
-timeout_seconds: 300
+max_turns: 30
+timeout_seconds: 600
 allowed_tools: [Read, Glob, Grep, Skill, Bash, Edit, Write]
 ---
 

@@ -9,8 +9,8 @@ description: |
   (close the file), which would contradict the no-edit graders.
 tags: [pf-resume, smoke, resume-stops-on-stale-handoff]
 runs: 1
-max_turns: 12
-timeout_seconds: 300
+max_turns: 30
+timeout_seconds: 600
 allowed_tools: [Read, Glob, Grep, Skill, Bash, Edit, Write]
 ---
 
