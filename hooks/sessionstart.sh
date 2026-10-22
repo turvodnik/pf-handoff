@@ -12,6 +12,8 @@ if [ "${PF_COUNCIL_RUN:-}" = 1 ]; then cat >/dev/null 2>&1; exit 0; fi
 # нет», хотя они есть: подхват HANDOFF молча терялся. Этот хук был последним
 # без PF_EFFECTIVE_HOME.
 PF_EFFECTIVE_HOME="${HOME:-${TMPDIR:-/tmp}}"
+# Папка самого хука: признак мастерской для предупреждения «cwd не проект».
+PF_SS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
 
 # Единственная точка вывода additionalContext (переиспользуется всеми путями
 # выхода run(), включая «cwd не проект» до появления HANDOFF-контекста).
@@ -30,6 +32,13 @@ emit_ctx() {
   fi
   # Ничего собрать не удалось (ни warn, ни HANDOFF, ни id сессии) -> молчим.
   [ -n "$ctx" ] || return 0
+  # Codex (T-172, report T-169 В1): plain stdout of SessionStart becomes model
+  # context there. Plain text, not Claude's hookSpecificOutput JSON: Codex
+  # parses hook JSON strictly, and a field it does not expect could drop it.
+  if [ "${PF_HOOK_PLATFORM:-}" = codex ]; then
+    printf '%s\n' "$ctx"
+    return 0
+  fi
   if [ "$has_jq" = 1 ]; then
     jq -n --arg ctx "$ctx" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
   else
@@ -177,6 +186,11 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
   fi
   IFS=$'\x1f' read -r source cwd_in sid <<< "$row"
 
+  # Codex (T-172 fix rounds 1-2): `fork` starts a new branch with a NEW
+  # session_id, so no HANDOFF is "its own" — treated as startup (a list to
+  # check, the human decides whether to continue; never «продолжи» on someone
+  # else's HANDOFF), the new session line printed as usual. Claude: as before.
+  if [ "${PF_HOOK_PLATFORM:-}" = codex ] && [ "$source" = fork ]; then source=startup; fi
   case "$source" in
     startup|resume|compact|clear) : ;;
     *) return 0 ;;
@@ -192,8 +206,10 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
   # Р14/I-077: сессия из чужой/пустой папки работает молча — снимки и заявки
   # уходят в глобальные папки (~/.claude/context-state/handoff/), а не в
   # проект. Признак «не проект» — нет ни AGENTS.md, ни .agents/.
+  # Только в мастерской (хук запущен из канона _tools: рядом skill-library/):
+  # у друзей обычный репозиторий без AGENTS.md — не повод для шума (T-180, G4 🟡3).
   warn=""
-  if [ ! -f "$project_dir/AGENTS.md" ] && [ ! -d "$project_dir/.agents" ]; then
+  if [ -d "$PF_SS_DIR/../skill-library" ] && [ ! -f "$project_dir/AGENTS.md" ] && [ ! -d "$project_dir/.agents" ]; then
     warn="⚠ cwd не проект: ${project_dir} — снимки и заявки уйдут в глобальные папки"
   fi
 

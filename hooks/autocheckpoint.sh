@@ -99,15 +99,27 @@ for line in sys.stdin:
         d = json.loads(line)
     except Exception:
         continue
-    if d.get("type") != "user":
-        continue
-    m = d.get("message") or {}
-    c = m.get("content")
     txt = ""
-    if isinstance(c, str):
-        txt = c
-    elif isinstance(c, list):
-        txt = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+    if d.get("type") == "user":
+        m = d.get("message") or {}
+        c = m.get("content")
+        if isinstance(c, str):
+            txt = c
+        elif isinstance(c, list):
+            txt = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+    elif d.get("type") == "response_item":
+        # Codex rollout (T-172): a user turn is response_item with
+        # payload.role == "user", parts of type input_text. Codex also injects
+        # user-role parts of its own (<environment_context>, the AGENTS.md
+        # text) — those are not the human and are skipped.
+        pl = d.get("payload") or {}
+        if not isinstance(pl, dict) or pl.get("role") != "user":
+            continue
+        parts = [p.get("text", "") for p in (pl.get("content") or [])
+                 if isinstance(p, dict) and p.get("type") == "input_text"]
+        txt = " ".join(t for t in parts if not t.lstrip().startswith(("<", "# AGENTS.md instructions")))
+    else:
+        continue
     txt = " ".join(txt.split())
     if txt and not txt.startswith("<"):
         out.append(txt[:300])

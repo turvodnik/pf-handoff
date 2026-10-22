@@ -4,6 +4,34 @@
 
 Semver: breaking changes (HANDOFF file format, state file names, skill contracts, install scheme) = major; new features = minor; fixes = patch.
 
+## [2.1.0] — 2026-10-22
+
+### Upgrade notes
+
+- **`hooks/secrets-guard.sh` is gone, and nothing public replaces it.** The installer never registered it, so a plain update changes nothing for you. If you added it to `~/.claude/settings.json` by hand, that `PreToolUse` entry now runs nothing (or fails on every Bash call) — the guard is off. `bash hooks/doctor.sh` prints a `WARN` line naming the entry, with a ready command that removes exactly it (a backup is made first). Keep a guard of your own if you need one.
+
+### Added
+
+- **Codex hooks.** `bash install.sh --codex` (or `bash hooks/install.sh --codex`) registers two hooks in `~/.codex/hooks.json` — session start (`sessionstart.sh`) and before compaction (`precompact.sh`), both with `PF_HOOK_PLATFORM=codex`. Claude Code settings are not touched. Our groups are appended at the end of each event list, so the hooks of other tools keep their definitions and positions (Codex trusts a hook by both); a re-run replaces our command in place. A backup `hooks.json.bak-<timestamp>` is made first and never overwrites an earlier one. Codex runs the hooks only after you trust each one: open `codex`, type `/hooks`. Under Codex: the session-start context is plain text; the compaction block is `{"continue":false,…}` on stdout with exit 0 (exit 2 is a hook failure there); a Codex subagent's compaction writes no snapshot (`SKIPPED-subagent` in `compacts.log`), so the parent's snapshot is not overwritten; a `fork` is treated as a new start; the snapshot reads the human's turns from the Codex rollout and skips the parts Codex injects itself. With `--codex` the top-level `install.sh` does not run `doctor.sh` (it checks Claude Code only) and exits 0.
+- **Where to keep `SOLUTIONS.md`.** `install.sh` asks: `1` — in your own GitHub repository, `2` — locally (default; silently local with no terminal); `PF_HANDOFF_SOLUTIONS=local|github:<url>` answers without a question. The choice goes to `~/.config/pf-handoff/config.json` (`solutions_store`, `solutions_repo`, `solutions_path`); a re-run keeps an existing file, an older file only gets `solutions_path` added. If `~/.config` is not writable, the installer prints a `WARN` with the fix and goes on — the hooks are still installed. `pf-handoff` step 5 (closing) appends a reusable solution to the `solutions_path` file; without `config.json` it uses the file your rules name, or skips the step; it pushes only when `solutions_store` is `github`.
+- **Uninstall command.** `bash hooks/install.sh --uninstall` removes our hooks and status line from `~/.claude/settings.json`; with `--codex` (or `--codex-home DIR`) — our two hooks from Codex's `hooks.json`. Every other entry stays, a backup is made first, a missing file is not an error. The README lists the folders to delete after it, `~/.config/pf-handoff/` included.
+- **`doctor.sh` names dead registrations.** A hook entry (any event) whose script is missing from a pf-handoff clone gets a `WARN` line with the path and a ready command that drops exactly that entry, however the path is spelled (in full, with `~`, `$HOME` or a quoted apostrophe). The command says how many entries it removed and makes a timestamped backup first; with nothing to remove it exits 1 and leaves the file as is. The exit code of `doctor.sh` does not change.
+
+### Changed
+
+- **`sessionstart.sh`:** the warning «cwd не проект» is printed only when the hook runs from the author's workshop layout (`skill-library/` next to the hooks folder). In a regular install a folder without `AGENTS.md` is not a reason for noise. The README no longer promises it.
+- **`doctor.sh`:** an unset `autoCompactWindow` is now a `WARN` line with the recommended values (`/autocompact 800000` for a 1M model, `180000` for a 200k one), not `OK`. A `WARN` does not change the exit code.
+- **Docs** (`docs/context-rules.md`, the `pf-handoff` reference): the cross-project solutions layer names the `solutions_path` file; Codex hooks get no window percentage, so under Codex the HANDOFF is kept at milestones; a Codex paragraph next to the compaction gate.
+- `.claude-plugin/plugin.json`: keyword `context-budget` → `context-window`.
+
+### Fixed
+
+- **The test suite failed for anyone cloning 2.0.1 a week after the release.** `tests/guard-cases.sh` stamped its HANDOFF fixtures with fixed dates (2026-10-08/09); `sessionstart.sh` skips HANDOFFs older than 7 days, so the cases went red once those dates aged. Every HANDOFF and state fixture now gets its file time from the same clock the hooks read (`touch` after writing; older ones relative to the current date, BSD and GNU `date`). Checked with the process clock shifted by +3, +30 and +365 days (libfaketime): green. The hooks themselves were not affected.
+
+### Removed
+
+- **`hooks/secrets-guard.sh`** — the `PreToolUse` guard on Bash (with a fallback copy of the guard since 2.0.1). The installer never registered it, and keeping a second copy of the guard here made the two drift apart. There is no public replacement; see «Upgrade notes» above if you registered it by hand.
+
 ## [2.0.1] — 2026-10-12
 
 ### Fixed

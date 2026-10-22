@@ -25,7 +25,7 @@ A small kit — rules, two skills, and four hooks — that fixes the core pain o
      `Session: 0.0% | Reset: 4hr 56m | Weekly: 18.0% | Weekly Reset: 4d 12hr 6m`
      The bar colour follows the zones (green < 40%, yellow 40–59%, red ≥ 60%); Session/Weekly show your subscription rate limits with time to reset; the branch segment shows lines added/removed this session. Segments degrade gracefully when data is absent. Renders in the Claude Code terminal (other CLIs have no custom-statusline hook; the desktop app doesn't render a status line — the sensor falls back to transcript parsing there).
    - `context-guard.sh` — at the thresholds (default **40 / 60 / 75 % of the window**) injects a short directive to the model: at 40 — a short HANDOFF checkpoint and big chunks to subagents; at 60 — a full `pf-handoff`, no new medium/large chunks; at 75 — the final handoff, finish the step to a verifiable point. Silent otherwise. If the state file is missing it computes the percentage from the session transcript (fallback). The window size is the one the status line last reported (the harness's own number); without it, 1M is assumed for the current model family, and for any other model a window the guard estimated earlier, else 1M. **Subagents get no directives at all**: their window is small and the harness compacts it by itself, and the HANDOFF belongs to the task owner, not to a subagent. A turn that calls the server-side `advisor` tool is counted by its last main-model iteration, not by the doubled sum the API reports for it.
-   - `sessionstart.sh` — after a compaction (automatic and manual alike) and on resume it tells the agent to read its own cheat-sheet (matched by `session_id`; else the newest one without a session id, with a list) and continue, and lists the autopilot jobs still marked as running in its registry; after a manual `/clear` it only points at the cheat-sheet (`/pf-resume <slug>`) — you decide whether to continue; on a fresh startup it only lists the active cheat-sheets with their `/pf-resume <slug>` pointers — a new chat may be about another task; fields read from the file reach the model clipped to 120 characters. Every start also ends with one line `Сессия: <8 characters>` — the value for `session_id` in the HANDOFF and the registry. In a child CLI started by pf-workflow's `council.sh` (`PF_COUNCIL_RUN=1`) all hooks stay silent. In a directory that is not a project (no `AGENTS.md`, no `.agents/`) it warns that snapshots go to the global folders. Also cleans up state files older than 14 days.
+   - `sessionstart.sh` — after a compaction (automatic and manual alike) and on resume it tells the agent to read its own cheat-sheet (matched by `session_id`; else the newest one without a session id, with a list) and continue, and lists the autopilot jobs still marked as running in its registry; after a manual `/clear` it only points at the cheat-sheet (`/pf-resume <slug>`) — you decide whether to continue; on a fresh startup it only lists the active cheat-sheets with their `/pf-resume <slug>` pointers — a new chat may be about another task; fields read from the file reach the model clipped to 120 characters. Every start also ends with one line `Сессия: <8 characters>` — the value for `session_id` in the HANDOFF and the registry. In a child CLI started by pf-workflow's `council.sh` (`PF_COUNCIL_RUN=1`) all hooks stay silent. Also cleans up state files older than 14 days.
    - `precompact.sh` — **the gate before compaction**: on every compaction (manual `/compact` and automatic alike) it calls `autocheckpoint.sh` to write a state snapshot, logs the attempt to `~/.claude/context-state/compacts.log`, and **stops the compaction (exit 2) if no snapshot could be written anywhere**. See ["The gate before compaction"](#the-gate-before-compaction) below — it is the one part of this kit that can say "no".
    - `autocheckpoint.sh` — not registered in `settings.json`; the two hooks above call it directly. It assembles the snapshot `<project>/.agents/runtime/handoff/<date>-auto-<session>.md` from facts on disk (branch, uncommitted changes, last commits, open task packets, live cheat-sheets, the last human turns, window fill). It is *not* a `pf-handoff` checkpoint — a script cannot tell what is proven from what is merely claimed; it only guarantees that compaction never happens over nothing.
 
@@ -50,7 +50,7 @@ cd pf-handoff
 bash install.sh
 ```
 
-That's it for the automated part: the installer copies both skills (as plain copies — to `~/.claude/skills`, plus `~/.codex`/`~/.gemini` if those CLIs exist), registers the hooks in `~/.claude/settings.json` (backing it up first; a missing settings.json is created), and runs the health check — every line should say OK.
+That's it for the automated part: the installer copies both skills (as plain copies — to `~/.claude/skills`, plus `~/.codex`/`~/.gemini` if those CLIs exist), registers the hooks in `~/.claude/settings.json` (backing it up first; a missing settings.json is created), and runs the health check — every line should say OK; the one `WARN` about `autoCompactWindow` on a fresh machine is a recommendation, not an error (see [Configuration](#configuration)).
 
 The one manual step: **paste the contents of `docs/rules-section.md`** at the end of your `~/.claude/CLAUDE.md` (or your canonical AGENTS.md in a multi-agent setup). The skills refer to these rules as "§13" — if your section numbering differs, keep the heading as-is or adjust the references.
 
@@ -64,6 +64,10 @@ Notes:
 - **Coming from a version before 2.0.0**: the old installer replaced your `statusLine` with its own. The previous value is in the **earliest** settings backup `<settings file>.bak-<YYYYMMDD-HHMMSS>` next to `~/.claude/settings.json` — the one made before the first pf-handoff install; later backups already hold our line. The earliest one is the first line of `ls -1 ~/.claude/settings.json.bak-* | sort | head -1`. To get it back, copy the `statusLine` block from that backup into the settings file and run `bash install.sh` again — a foreign status line is now kept (KEPT).
 - `.claude-plugin/plugin.json` exists for `claude plugin validate`/`eval` only — it does not declare `hooks`, so installing this repo as a plugin never double-registers the four hooks above; `install.sh` (writing to `~/.claude/settings.json`) stays the install path.
 
+**Where to keep `SOLUTIONS.md`** (the log of solved problems). At install time `install.sh` asks: `1` — in your own GitHub repository, `2` — locally (default). With no terminal it silently picks local. `PF_HANDOFF_SOLUTIONS=local` or `PF_HANDOFF_SOLUTIONS=github:<url>` answers without a question. The choice is written to `~/.config/pf-handoff/config.json` as `{"solutions_store": "local"|"github", "solutions_repo": "<url or empty>", "solutions_path": "<file>"}`; a re-run keeps an existing file unless the variable is set (an older file only gets `solutions_path` added). Delete the file or set the variable to change it. `solutions_path` is the file the agent appends to at session close: `~/.config/pf-handoff/SOLUTIONS.md` for local, `~/.config/pf-handoff/solutions/SOLUTIONS.md` for GitHub — clone your repository there once with the `git clone` command the installer prints.
+
+**Codex.** `bash install.sh --codex` installs the two hooks Codex supports (session start, before compaction) into `~/.codex/hooks.json` instead of the Claude Code ones. Codex runs them only after you trust each one: open `codex`, type `/hooks`. Under Codex the compaction gate answers `{"continue":false}` instead of exit code 2, and the hooks get no window percentage — the HANDOFF is kept at milestones.
+
 ### Update
 
 ```bash
@@ -74,29 +78,14 @@ The hook entries in `settings.json` point into the clone, so `git pull` already 
 
 Coming from v1.10.0: the hooks now put a `.gitignore` into an existing `.agents/runtime/handoff/` as well, but snapshots committed before that stay in git — check with `git ls-files .agents/runtime/handoff` and, if it lists files, untrack them with `git rm -r --cached .agents/runtime/handoff`.
 
-Uninstall — remove only our entries, keep every other setting (restoring an old backup would roll back everything written since). Run from the clone; a copy of the settings file is made first:
+Uninstall — remove only our entries, keep every other setting (restoring an old backup would roll back everything written since). Run from the clone; each file is backed up first (`<file>.bak-<timestamp>`), a missing file is simply skipped:
 
 ```bash
-cp ~/.claude/settings.json ~/.claude/settings.json.bak-before-uninstall
-python3 - ~/.claude/settings.json "$PWD/hooks/" <<'EOF'
-import json, sys
-path, ours = sys.argv[1], sys.argv[2]
-d = json.load(open(path, encoding="utf-8"))
-mine = lambda c: ours in str(c or "").replace("'\\''", "'")
-hooks = d.get("hooks") or {}
-for evt in list(hooks):
-    for g in hooks[evt]:
-        g["hooks"] = [h for h in g.get("hooks", []) if not mine(h.get("command"))]
-    hooks[evt] = [g for g in hooks[evt] if g.get("hooks")]
-    if not hooks[evt]:
-        del hooks[evt]
-if mine((d.get("statusLine") or {}).get("command")):
-    del d["statusLine"]
-json.dump(d, open(path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
-EOF
+bash hooks/install.sh --uninstall          # Claude Code: our 4 hooks + status line in ~/.claude/settings.json
+bash hooks/install.sh --uninstall --codex  # Codex: our 2 hooks in ~/.codex/hooks.json (--codex-home DIR for another one)
 ```
 
-Then delete the skill copies: `rm -rf ~/.claude/skills/pf-handoff ~/.claude/skills/pf-resume` (and the same two folders under `~/.codex/skills` and `~/.gemini/skills` if they exist), and the rules section you pasted into `~/.claude/CLAUDE.md`.
+Under Codex, open `codex` and type `/hooks` afterwards — Codex may ask you to trust the remaining hooks again. Then delete the skill copies: `rm -rf ~/.claude/skills/pf-handoff ~/.claude/skills/pf-resume` (and the same two folders under `~/.codex/skills` and `~/.gemini/skills` if they exist), the settings folder `rm -rf ~/.config/pf-handoff` (the SOLUTIONS choice and the status-bar config; move your `SOLUTIONS.md` out first if you keep it locally), and the rules section you pasted into `~/.claude/CLAUDE.md`.
 
 ## Configuration
 
@@ -161,7 +150,7 @@ Steps an AI agent (Claude Code, Codex, …) can run exactly as written. Tell it:
    - `WARN: KEPT: <event> → <path> is not a pf-handoff hook …` — another tool's file with our file name; our hook for that event is NOT installed. Name it to the human; `--force` replaces it (a `REPLACED:` line names what was replaced) only after the human says yes.
    - `MOVED: <event> <old path> → <new path>` — an older pf-handoff clone was replaced by this one. Nothing to do.
    - `SKIP: …` — a skill folder is a symlink or someone else's folder. Name it to the human.
-4. **Check.** `bash hooks/doctor.sh` — every line `OK`, exit code 0. A `WARN` line says what is off and how to fix it; a `FAIL` line names what is broken.
+4. **Check.** `bash hooks/doctor.sh` — every line `OK` except the `WARN` about `autoCompactWindow` (a recommendation: name it to the human, do not change their settings yourself), exit code 0. Any other `WARN` line says what is off and how to fix it; a `FAIL` line names what is broken.
 5. **Rules (ask the human first — it is their file).** Append the part of `docs/rules-section.md` (or `docs/rules-section.ru.md`) below its `---` line to the end of `~/.claude/CLAUDE.md`.
 6. **Restart Claude Code** (a new session) so the hooks and the status line load.
 

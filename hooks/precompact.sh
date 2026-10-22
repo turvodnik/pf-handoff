@@ -25,7 +25,8 @@ if [ "${PF_COUNCIL_RUN:-}" = 1 ]; then cat >/dev/null 2>&1; exit 0; fi
 HOOK_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 PF_EFFECTIVE_HOME="${HOME:-${TMPDIR:-/tmp}}"
 
-# rc=0 — сжатие разрешено, rc=2 — заблокировано.
+# rc=0 — сжатие разрешено, rc=2 — заблокировано (Claude Code). Под меткой
+# PF_HOOK_PLATFORM=codex (T-172) блок — JSON {"continue":false} на stdout и rc=0.
 run() {
   local input ts log_dir
   # bash >= 4.4 prints "ignored null byte" to stderr when a NUL reaches a
@@ -65,9 +66,9 @@ run() {
   local has_jq=0
   command -v jq >/dev/null 2>&1 && has_jq=1
 
-  local row session_id trigger cwd_in transcript_path
+  local row session_id trigger cwd_in transcript_path agent_id
   if [ "$has_jq" = 1 ]; then
-    row=$(printf '%s' "$input" | jq -r '[(.session_id // ""), (.trigger // ""), (if (.workspace|type) == "object" and ((.workspace.current_dir // "") != "") then .workspace.current_dir else (.cwd // "") end), (.transcript_path // "")] | join("\u001f")' 2>/dev/null)
+    row=$(printf '%s' "$input" | jq -r '[(.session_id // ""), (.trigger // ""), (if (.workspace|type) == "object" and ((.workspace.current_dir // "") != "") then .workspace.current_dir else (.cwd // "") end), (.transcript_path // ""), ((.agent_id // "") | tostring)] | join("\u001f")' 2>/dev/null)
   else
     row=$(printf '%s' "$input" | python3 -c '
 import json, sys
@@ -77,10 +78,19 @@ except Exception:
     d = {}
 ws = d.get("workspace")
 cwd = (ws.get("current_dir") if isinstance(ws, dict) else None) or d.get("cwd") or ""
-print("\x1f".join([str(d.get("session_id") or ""), str(d.get("trigger") or ""), cwd, str(d.get("transcript_path") or "")]))
+print("\x1f".join([str(d.get("session_id") or ""), str(d.get("trigger") or ""), cwd, str(d.get("transcript_path") or ""), str(d.get("agent_id") or "")]))
 ' 2>/dev/null)
   fi
-  IFS=$'\x1f' read -r session_id trigger cwd_in transcript_path <<< "$row"
+  IFS=$'\x1f' read -r session_id trigger cwd_in transcript_path agent_id <<< "$row"
+
+  # Codex subagent (T-172 fix round 1): its PreCompact carries agent_id /
+  # agent_type and the PARENT's session_id — a snapshot here would overwrite
+  # the parent's. Subagents write no snapshot (same rule as agent-* in
+  # autocheckpoint.sh): rc 0, empty stdout, compaction allowed.
+  if [ "${PF_HOOK_PLATFORM:-}" = codex ] && [ -n "${agent_id:-}" ]; then
+    printf '%s %s %s %s SKIPPED-subagent (codex agent_id, no snapshot by design)\n' "$ts" "${session_id:-?}" "${trigger:-?}" "${cwd_in:-?}" >> "$log_dir/compacts.log"
+    return 0
+  fi
 
   # --- обязательный снимок перед сжатием -----------------------------------
   local ac="$HOOK_DIR/autocheckpoint.sh" snap="" rc=0
@@ -118,6 +128,15 @@ compacting at all. What you (or the agent) can do:
 (RU) Сжатие остановлено: авто-снимок состояния записать не удалось — сделай
 pf-handoff руками или почини запись, потом повтори сжатие.
 EOF
+    # Codex (T-172, report T-169 В3): exit 2 in PreCompact is a hook FAILURE
+    # there and the compaction goes ahead; the only block is this JSON on
+    # stdout with rc 0. Codex parses it strictly — only continue, stopReason,
+    # suppressOutput, systemMessage; any other field (Claude's "decision",
+    # "async") silently drops the block. So exactly two fields, nothing else.
+    if [ "${PF_HOOK_PLATFORM:-}" = codex ]; then
+      printf '%s\n' '{"continue":false,"stopReason":"pf-handoff: compaction stopped, the session snapshot was not written. Run pf-handoff by hand or fix write access, then compact again."}'
+      return 0
+    fi
     return 2
   fi
 

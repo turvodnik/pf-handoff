@@ -13,11 +13,20 @@
 set -u
 
 FORCE=0
-for a in "$@"; do
-  case "$a" in
+CODEX=0
+CODEX_DIR=""
+UNINSTALL=0
+while [ $# -gt 0 ]; do
+  case "$1" in
     --force) FORCE=1 ;;
-    *) echo "install.sh: unknown flag: $a (valid: --force)" >&2; exit 2 ;;
+    --uninstall) UNINSTALL=1 ;;
+    --codex) CODEX=1 ;;
+    --codex-home)
+      [ -n "${2:-}" ] || { echo "install.sh: --codex-home needs a directory" >&2; exit 2; }
+      CODEX=1; CODEX_DIR="$2"; shift ;;
+    *) echo "install.sh: unknown flag: $1 (valid: --force, --codex, --codex-home DIR, --uninstall)" >&2; exit 2 ;;
   esac
+  shift
 done
 
 SETTINGS_PATH="${CLAUDE_SETTINGS_PATH:-$HOME/.claude/settings.json}"
@@ -50,25 +59,15 @@ PRECOMPACT_SH="$SCRIPT_DIR/precompact.sh"
 # without this file would quietly turn into a wedged session later.
 AUTOCHECKPOINT_SH="$SCRIPT_DIR/autocheckpoint.sh"
 
+# --uninstall needs none of them: a clone with a script already gone must still
+# be able to remove its own entries.
 for f in "$STATUSLINE_SH" "$CONTEXT_GUARD_SH" "$SESSIONSTART_SH" "$PRECOMPACT_SH" "$AUTOCHECKPOINT_SH"; do
+  [ "$UNINSTALL" = 1 ] && break
   if [ ! -x "$f" ]; then
     echo "install.sh: expected script missing or not executable: $f" >&2
     exit 1
   fi
 done
-
-if [ ! -f "$SETTINGS_PATH" ]; then
-  # Fresh machine: Claude Code has not created settings.json yet — create a
-  # minimal one and continue (an out-of-the-box install is impossible otherwise).
-  mkdir -p "$(dirname "$SETTINGS_PATH")"
-  printf '{}\n' > "$SETTINGS_PATH"
-  echo "install.sh: settings.json not found — created a new empty one: $SETTINGS_PATH"
-fi
-
-if ! python3 -m json.tool "$SETTINGS_PATH" > /dev/null 2>&1; then
-  echo "install.sh: original $SETTINGS_PATH is invalid JSON, install aborted" >&2
-  exit 1
-fi
 
 # Guard wrapper "after the Orca pattern": exists/readable/executable — otherwise
 # silently drain stdin (same structure already used in settings.json).
@@ -103,6 +102,234 @@ wrap() {
   printf "if [ -f '%s' ] && [ -r '%s' ] && [ -x '%s' ] && command -v bash >/dev/null 2>&1; then bash '%s'; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi" \
     "$script" "$script" "$script" "$script"
 }
+
+# --- Codex (T-172) ----------------------------------------------------------
+# `--codex` registers TWO hooks in Codex's hooks.json and touches nothing of
+# Claude Code: SessionStart -> sessionstart.sh, PreCompact -> precompact.sh,
+# both with PF_HOOK_PLATFORM=codex (plain-text context; the compaction block
+# is {"continue":false} with rc 0, not exit 2 — report T-169 В1, В3).
+# Codex trusts a hook by the hash of its definition AND its position
+# (<file>:<event>:<group>:<handler>, report T-169 В4): our groups go to the END
+# of each event list, so the indexes of the Orca groups do not move and their
+# trust stays. A second run replaces our command in place (same bytes -> same
+# hash -> trust kept). Edits of the scripts themselves need no new trust.
+# No ~/.codex/prompts file: Codex 0.162 has no loader for it (T-169 В6).
+# codex_foreign FILE — a fingerprint of every hook that is not ours
+# (event, group index, handler index, definition), sorted-key JSON; empty on a
+# read error. Our groups are appended at the END, so before == after proves
+# the foreign hooks kept both their definitions and their positions (Codex
+# trust key, T-169 В4).
+codex_foreign() {
+  python3 - "$1" 2>/dev/null <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+out = []
+for evt, arr in sorted((d.get("hooks") or {}).items()):
+    for gi, g in enumerate(arr if isinstance(arr, list) else []):
+        for hi, h in enumerate((g.get("hooks") or []) if isinstance(g, dict) else []):
+            c = str(h.get("command") or "") if isinstance(h, dict) else ""
+            if "PF_HOOK_PLATFORM=codex" in c:
+                continue
+            out.append([evt, gi, hi, {k: v for k, v in g.items() if k != "hooks"}, h])
+print(json.dumps(out, sort_keys=True, ensure_ascii=False))
+PY
+}
+
+codex_install() {
+  local dir="${CODEX_DIR:-$HOME/.codex}" hooks_json ts backup tmp ss_cmd pc_cmd before after
+  hooks_json="$dir/hooks.json"
+  if [ -L "$hooks_json" ]; then
+    hooks_json="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$hooks_json")"
+    echo "install.sh: hooks.json is a symlink, working with its target: $hooks_json"
+  fi
+  if [ ! -f "$hooks_json" ]; then
+    mkdir -p "$(dirname "$hooks_json")" || { echo "install.sh: cannot create $(dirname "$hooks_json")" >&2; return 1; }
+    printf '{"hooks":{}}\n' > "$hooks_json"
+    echo "install.sh: hooks.json not found — created a new one: $hooks_json"
+  fi
+  if ! python3 -m json.tool "$hooks_json" > /dev/null 2>&1; then
+    echo "install.sh: $hooks_json is invalid JSON, install aborted (nothing changed)" >&2
+    return 1
+  fi
+  ss_cmd="PF_HOOK_PLATFORM=codex; export PF_HOOK_PLATFORM; $(wrap "$SESSIONSTART_SH")"
+  pc_cmd="PF_HOOK_PLATFORM=codex; export PF_HOOK_PLATFORM; $(wrap "$PRECOMPACT_SH")"
+  ts="$(date +%Y%m%d-%H%M%S)"
+  # Never overwrite an earlier backup (two runs in one second would replace
+  # the pre-install copy with an already-patched file): pick a free name.
+  backup="${hooks_json}.bak-${ts}"
+  local n=1
+  while [ -e "$backup" ]; do backup="${hooks_json}.bak-${ts}-${n}"; n=$((n + 1)); done
+  cp "$hooks_json" "$backup" || { echo "install.sh: backup failed, install aborted" >&2; return 1; }
+  echo "install.sh: backup created: $backup"
+  # Foreign (non-pf-handoff) hook commands, counted per entry, not per line
+  # (grep -c sees one line in a compact file and many after the re-indent).
+  before=$(codex_foreign "$hooks_json")
+  tmp="$(mktemp "${hooks_json}.XXXXXX")"
+  if ! python3 - "$hooks_json" "$ss_cmd" "$pc_cmd" > "$tmp" 2>/dev/null <<'PY'
+import json, sys
+path, ss_cmd, pc_cmd = sys.argv[1:4]
+d = json.load(open(path, encoding="utf-8"))
+if not isinstance(d, dict):
+    raise SystemExit(1)
+hooks = d.setdefault("hooks", {})
+if not isinstance(hooks, dict):
+    raise SystemExit(1)
+
+def ours(h, marker):
+    c = str(h.get("command") or "") if isinstance(h, dict) else ""
+    return marker in c and "PF_HOOK_PLATFORM=codex" in c
+
+for evt, marker, cmd in (("SessionStart", "/sessionstart.sh", ss_cmd),
+                         ("PreCompact", "/precompact.sh", pc_cmd)):
+    arr = hooks.setdefault(evt, [])
+    if not isinstance(arr, list):
+        raise SystemExit(1)
+    placed = False
+    out = []
+    for g in arr:
+        hs = g.get("hooks") if isinstance(g, dict) else None
+        if not isinstance(hs, list) or not any(ours(h, marker) for h in hs):
+            out.append(g)
+            continue
+        new = []
+        for h in hs:
+            if ours(h, marker):
+                if placed:
+                    continue          # a duplicate of ours: dropped
+                h = dict(h, command=cmd); placed = True
+            new.append(h)
+        if new:
+            out.append(dict(g, hooks=new))
+    if not placed:
+        out.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+    hooks[evt] = out
+print(json.dumps(d, indent=2, ensure_ascii=False))
+PY
+  then
+    rm -f "$tmp"
+    echo "install.sh: could not merge $hooks_json, no changes applied" >&2
+    return 1
+  fi
+  if ! python3 -m json.tool "$tmp" > /dev/null 2>&1 || [ ! -s "$tmp" ]; then
+    rm -f "$tmp"
+    echo "install.sh: merge produced invalid JSON, no changes applied" >&2
+    return 1
+  fi
+  after=$(codex_foreign "$tmp")
+  if [ -z "$before" ] || [ "$after" != "$before" ]; then
+    rm -f "$tmp"
+    echo "install.sh: foreign (Orca) entries would change, no changes applied" >&2
+    return 1
+  fi
+  # mktemp creates the file 600: keep the original mode of hooks.json.
+  python3 -c 'import shutil,sys; shutil.copymode(sys.argv[1], sys.argv[2])' "$hooks_json" "$tmp" 2>/dev/null || :
+  if ! mv "$tmp" "$hooks_json"; then
+    rm -f "$tmp"
+    echo "install.sh: could not replace $hooks_json (permissions, file flags or a race) — NOT installed, the file is as it was" >&2
+    return 1
+  fi
+  echo "install.sh: done. $hooks_json: pf-handoff SessionStart + PreCompact (Codex); foreign (Orca) entries unchanged."
+  if [ -n "${CODEX_HOME:-}" ] && [ "$(cd "$CODEX_HOME" 2>/dev/null && pwd -P)" != "$(cd "$dir" 2>/dev/null && pwd -P)" ]; then
+    echo "install.sh: NOTE: CODEX_HOME=$CODEX_HOME — Codex started with it reads ITS OWN hooks.json and keeps its own trust."
+    echo "            To cover it too: bash '$SCRIPT_DIR/install.sh' --codex-home \"\$CODEX_HOME\""
+  fi
+  echo
+  echo "Trust step (Codex runs a new or changed hook only after you approve it):"
+  echo "  open \`codex\`, type /hooks, check the two pf-handoff commands (sessionstart.sh, precompact.sh) and trust them."
+  echo "  Repeat only after hooks.json changes, not after updates of the scripts."
+  echo "⏳ человек: в Codex выполнить /hooks и доверить 2 хука pf-handoff · $(date +%Y-%m-%d)"
+  return 0
+}
+
+# --- Uninstall (QA 2.1.0, H4) -----------------------------------------------
+# `--uninstall` removes only our entries and keeps every other setting:
+# Claude Code — hooks and statusLine whose command names this clone's hooks/
+# directory; with --codex / --codex-home — the Codex hooks install.sh marks
+# with PF_HOOK_PLATFORM=codex. A missing file means nothing to remove (rc 0).
+# A backup is made before the file is written. Removing our Codex groups moves
+# later foreign groups up by one, so Codex asks to trust those again (/hooks).
+uninstall() {
+  local file kind backup ts n=1 tmp
+  if [ "$CODEX" = 1 ]; then file="${CODEX_DIR:-$HOME/.codex}/hooks.json"; kind=codex; else file="$SETTINGS_PATH"; kind=claude; fi
+  if [ -L "$file" ]; then file="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$file")"; fi
+  if [ ! -f "$file" ]; then
+    echo "install.sh: $file not found — no pf-handoff entries to remove"
+    return 0
+  fi
+  python3 -m json.tool "$file" > /dev/null 2>&1 || { echo "install.sh: $file is invalid JSON, nothing changed" >&2; return 1; }
+  tmp="$(mktemp "${file}.XXXXXX")"
+  if ! python3 - "$file" "$kind" "$SCRIPT_DIR/" > "$tmp" 2>/dev/null <<'PY'
+import json, sys
+path, kind, here = sys.argv[1:4]
+d = json.load(open(path, encoding="utf-8"))
+if not isinstance(d, dict):
+    raise SystemExit(1)
+def mine(c):
+    c = str(c or "").replace("'\\''", "'")
+    if kind == "codex":
+        return "PF_HOOK_PLATFORM=codex" in c and ("/sessionstart.sh" in c or "/precompact.sh" in c)
+    return here in c
+n = 0
+hooks = d.get("hooks") if isinstance(d.get("hooks"), dict) else {}
+for evt in list(hooks):
+    arr = hooks[evt] if isinstance(hooks[evt], list) else []
+    out = []
+    for g in arr:
+        hs = g.get("hooks") if isinstance(g, dict) else None
+        if not isinstance(hs, list):
+            out.append(g); continue
+        keep = [h for h in hs if not (isinstance(h, dict) and mine(h.get("command")))]
+        n += len(hs) - len(keep)
+        if keep:
+            out.append(dict(g, hooks=keep))
+    if out:
+        hooks[evt] = out
+    elif isinstance(hooks[evt], list):
+        del hooks[evt]
+sl = d.get("statusLine")
+if kind == "claude" and isinstance(sl, dict) and mine(sl.get("command")):
+    del d["statusLine"]; n += 1
+print(json.dumps(d, indent=2, ensure_ascii=False))
+PY
+  then
+    rm -f "$tmp"; echo "install.sh: could not read $file, nothing changed" >&2; return 1
+  fi
+  if cmp -s <(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), sort_keys=True))' "$file") \
+            <(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), sort_keys=True))' "$tmp"); then
+    rm -f "$tmp"; echo "install.sh: no pf-handoff entries in $file — nothing changed"; return 0
+  fi
+  ts="$(date +%Y%m%d-%H%M%S)"; backup="${file}.bak-${ts}"
+  while [ -e "$backup" ]; do backup="${file}.bak-${ts}-${n}"; n=$((n + 1)); done
+  cp "$file" "$backup" || { rm -f "$tmp"; echo "install.sh: backup failed, nothing changed" >&2; return 1; }
+  python3 -c 'import shutil,sys; shutil.copymode(sys.argv[1], sys.argv[2])' "$file" "$tmp" 2>/dev/null || :
+  mv "$tmp" "$file" || { rm -f "$tmp"; echo "install.sh: could not replace $file — nothing changed" >&2; return 1; }
+  echo "install.sh: pf-handoff entries removed from $file (backup: $backup); other entries kept."
+  [ "$kind" = codex ] && echo "install.sh: Codex may ask to trust the remaining hooks again — open codex, type /hooks."
+  return 0
+}
+
+if [ "$UNINSTALL" = 1 ]; then
+  uninstall
+  exit $?
+fi
+
+if [ "$CODEX" = 1 ]; then
+  codex_install
+  exit $?
+fi
+
+if [ ! -f "$SETTINGS_PATH" ]; then
+  # Fresh machine: Claude Code has not created settings.json yet — create a
+  # minimal one and continue (an out-of-the-box install is impossible otherwise).
+  mkdir -p "$(dirname "$SETTINGS_PATH")"
+  printf '{}\n' > "$SETTINGS_PATH"
+  echo "install.sh: settings.json not found — created a new empty one: $SETTINGS_PATH"
+fi
+
+if ! python3 -m json.tool "$SETTINGS_PATH" > /dev/null 2>&1; then
+  echo "install.sh: original $SETTINGS_PATH is invalid JSON, install aborted" >&2
+  exit 1
+fi
 
 SL_CMD="$(wrap "$STATUSLINE_SH")"
 CG_CMD="$(wrap "$CONTEXT_GUARD_SH")"

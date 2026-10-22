@@ -426,6 +426,9 @@ ss_proj="$(mktempdir)"
 mkdir -p "$ss_proj/.agents/runtime/handoff"
 printf -- '---\nstatus: active\ntask: T-000\n---\n\n## State\nprobe\n' \
   > "$ss_proj/.agents/runtime/handoff/$(date +%Y-%m-%d)-probe.md"
+# touch: the file time from the same clock as the hook's `date` (QA 2.1.0, H1 —
+# a redirection takes it from the kernel, a shifted process clock would not match).
+touch "$ss_proj/.agents/runtime/handoff/$(date +%Y-%m-%d)-probe.md"
 ss_tmp="$(mktempdir)"
 ss_payload="$(printf '{"source":"startup","cwd":"%s","session_id":"t033-ss"}' "$ss_proj")"
 out=$(printf '%s' "$ss_payload" | env -u HOME TMPDIR="$ss_tmp" "$BASH_BIN" "$HOOKS_DIR/sessionstart.sh" 2>&1)
@@ -444,7 +447,7 @@ else
 fi
 
 # ===========================================================================
-group "sessionstart.sh warns when cwd is not a project (Р14/I-077)"
+group "sessionstart.sh: «cwd не проект» only in the author's workshop (Р14/I-077, T-180)"
 # ===========================================================================
 # A session started from a stray or empty folder used to work in total
 # silence: no AGENTS.md, no .agents/ -> nothing tells the agent that
@@ -455,12 +458,23 @@ group "sessionstart.sh warns when cwd is not a project (Р14/I-077)"
 ss_warn_home="$(mktempdir)"
 ss_bare="$(mktempdir)"
 ss_bare_payload="$(printf '{"source":"startup","cwd":"%s","session_id":"t132-ss"}' "$ss_bare")"
+# T-180: the warning names the workshop's own notions (claims), so it is printed
+# only when the hook runs from the workshop canon (skill-library/ next to the
+# hooks folder). This clone is a friend's install: an empty cwd -> no warning.
 out=$(printf '%s' "$ss_bare_payload" | env -u CLAUDE_PROJECT_DIR HOME="$ss_warn_home" "$BASH_BIN" "$HOOKS_DIR/sessionstart.sh" 2>&1)
 rc=$?
-if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'cwd не проект'; then
-  pass "sessionstart.sh (empty cwd, no AGENTS.md/.agents) -> warns 'cwd не проект'"
+if [ "$rc" = 0 ] && ! printf '%s' "$out" | grep -q 'cwd не проект'; then
+  pass "sessionstart.sh (friend's install, empty cwd) -> no 'cwd не проект' warning"
 else
-  fail "sessionstart.sh (empty cwd) -> rc=$rc, no warning in output" "$out"
+  fail "sessionstart.sh (friend's install, empty cwd) -> rc=$rc, warning printed" "$out"
+fi
+ss_ws="$(mktempdir)"; mkdir -p "$ss_ws/context-hooks" "$ss_ws/skill-library"; cp "$HOOKS_DIR/sessionstart.sh" "$ss_ws/context-hooks/"
+out=$(printf '%s' "$ss_bare_payload" | env -u CLAUDE_PROJECT_DIR HOME="$ss_warn_home" "$BASH_BIN" "$ss_ws/context-hooks/sessionstart.sh" 2>&1)
+rc=$?
+if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'cwd не проект'; then
+  pass "sessionstart.sh (workshop layout, empty cwd) -> warns 'cwd не проект'"
+else
+  fail "sessionstart.sh (workshop layout, empty cwd) -> rc=$rc, no warning in output" "$out"
 fi
 
 ss_named="$(mktempdir)"
@@ -971,7 +985,8 @@ PYEOF2
   fi
   # Y2: registrations of an OLDER pf-handoff clone are moved here (MOVED x5), doctor warns before; a canon-like copy without plugin.json stays KEPT.
   qa_old="$qa_root/old-clone"; clone_copy "$qa_old"
-  s="$qa_root/y2.json"; printf '{}' > "$s"
+  # autoCompactWindow set: doctor WARNs when it is unset (T-180), and "clean afterwards" is about the clones.
+  s="$qa_root/y2.json"; printf '{"autoCompactWindow": 800000}' > "$s"
   HOME="$qa_root/h" CLAUDE_SETTINGS_PATH="$s" "$BASH_BIN" "$qa_old/hooks/install.sh" >/dev/null 2>&1
   y2_dr=$(HOME="$qa_root/h" CLAUDE_SETTINGS_PATH="$s" "$BASH_BIN" "$HOOKS_DIR/doctor.sh" 2>&1); y2_drc=$?
   y2_out=$(HOME="$qa_root/h" CLAUDE_SETTINGS_PATH="$s" "$BASH_BIN" "$HOOKS_DIR/install.sh" 2>&1); y2_rc=$?

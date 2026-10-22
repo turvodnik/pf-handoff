@@ -46,6 +46,15 @@ finish() {
   if [ "$FAIL" -eq 0 ]; then echo "RESULT: GREEN"; return 0; else echo "RESULT: RED"; return 1; fi
 }
 mktempdir() { local d; d=$(mktemp -d "${TMPDIR:-/tmp}/guard-cases.XXXXXXXX"); CLEANUP_DIRS+=("$d"); printf '%s' "$d"; }
+# stamp_days_ago N — a `touch -t` stamp N days before now (BSD date -v, GNU
+# date -d). Fixtures used fixed dates (2026-10-08/09) and went stale once they
+# fell behind the 7-day cutoff of sessionstart.sh (T-172).
+stamp_days_ago() { date -v-"$1"d +%Y%m%d%H%M 2>/dev/null || date -d "$1 days ago" +%Y%m%d%H%M; }
+# wfix FILE — write stdin to FILE, then `touch` it. A shell redirection takes
+# the file time from the kernel, while the hooks compare it with `date`; a
+# clock shifted for the process (libfaketime: QA 2.1.0, H1) moves only the
+# second, and every fixture read as N days old. touch stamps both from one clock.
+wfix() { cat > "$1" && touch "$1"; }
 
 echo "guard-cases.sh — context-hooks regression suite (T-111)"
 echo "guard:      $GUARD"
@@ -58,7 +67,7 @@ seed_state() {
   local home="$1" sid="$2" body="$3" now
   mkdir -p "$home/.claude/context-state"
   now=$(date +%s)
-  printf '%s' "$body" | sed "s/@NOW@/$now/" > "$home/.claude/context-state/$sid.json"
+  printf '%s' "$body" | sed "s/@NOW@/$now/" | wfix "$home/.claude/context-state/$sid.json"
   # A seeded state must be valid JSON: jq reads the first value of a broken
   # file and the python3 branch reads {} — a typo would pass unnoticed.
   if ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$home/.claude/context-state/$sid.json" 2>/dev/null; then
@@ -727,7 +736,7 @@ group "sessionstart (T-165): «Прочитай HANDOFF» after compact/resume, 
 ss_proj() {
   local d="$1" body="$2"
   mkdir -p "$d/.agents/runtime/handoff"; touch "$d/AGENTS.md"
-  { printf -- '---\nstatus: active\nsession_id: sess-0001\ntask: T-999\n---\n# HANDOFF\n\n'; cat "$body"; } > "$d/.agents/runtime/handoff/2026-10-09-x.md"
+  { printf -- '---\nstatus: active\nsession_id: sess-0001\ntask: T-999\n---\n# HANDOFF\n\n'; cat "$body"; } | wfix "$d/.agents/runtime/handoff/2026-10-09-x.md"
 }
 # ss_out HOME PROJ SOURCE SID — the hook's additionalContext (all lines); rc kept in SS_RC.
 SS_RC=0
@@ -808,8 +817,8 @@ proj=$(mktempdir); mkdir -p "$proj/.agents"; o=$(ss_out "$home" "$proj" compact 
 [ "$o" = "Сессия: s7 — это значение поля session_id в HANDOFF/реестре." ] && [ "$SS_RC" = 0 ] && pass "no HANDOFF: only the session line, rc 0" || fail "no HANDOFF: unexpected output" "rc=$SS_RC o=$o"
 # Three active HANDOFFs: newest in the first line, the others below.
 proj=$(mktempdir); ss_proj "$proj" "$EMPTY"
-printf -- '---\nstatus: active\n---\n' > "$proj/.agents/runtime/handoff/2026-10-08-y.md"
-touch -t 202610081000 "$proj/.agents/runtime/handoff/2026-10-08-y.md" 2>/dev/null
+printf -- '---\nstatus: active\n---\n' | wfix "$proj/.agents/runtime/handoff/2026-10-08-y.md"
+touch -t "$(stamp_days_ago 2)" "$proj/.agents/runtime/handoff/2026-10-08-y.md" 2>/dev/null
 o=$(ss_out "$home" "$proj" resume sess-0001-s8)
 if printf '%s' "$o" | head -n 1 | grep -q '2026-10-09-x\.md' && printf '%s' "$o" | sed -n '2,$p' | grep -q 'Ещё активный HANDOFF: .*2026-10-08-y\.md'; then
   pass "two active HANDOFFs: newest on line 1, the other below"
@@ -846,9 +855,9 @@ else
 fi
 # Own HANDOFF by session_id (compact/resume); a fresher foreign HANDOFF is not ours.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
-printf -- '---\nstatus: active\nsession_id: aaaaaaaa-1111  # моя\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| OWN | own111 | запущен |\n' > "$proj/.agents/runtime/handoff/own.md"
-printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| FOREIGN | for222 | запущен |\n' > "$proj/.agents/runtime/handoff/foreign.md"
-touch -t 202610091000 "$proj/.agents/runtime/handoff/own.md"
+printf -- '---\nstatus: active\nsession_id: aaaaaaaa-1111  # моя\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| OWN | own111 | запущен |\n' | wfix "$proj/.agents/runtime/handoff/own.md"
+printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| FOREIGN | for222 | запущен |\n' | wfix "$proj/.agents/runtime/handoff/foreign.md"
+touch -t "$(stamp_days_ago 1)" "$proj/.agents/runtime/handoff/own.md"
 for src in compact resume; do
   o=$(ss_out "$home" "$proj" "$src" aaaaaaaa-1111-full); first=$(printf '%s\n' "$o" | head -n 1)
   if printf '%s' "$first" | grep -q 'handoff/own\.md' && printf '%s' "$first" | grep -q 'own111' \
@@ -879,7 +888,7 @@ printf '| Задание | Субагент | Статус |\n|---|---|---|\n| W
 for variant in dash missing; do
   proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
   if [ "$variant" = dash ]; then hdr='session_id: —'; else hdr='task: T-1'; fi
-  { printf -- '---\nstatus: active\n%s\n---\n' "$hdr"; cat "$NOSID"; } > "$proj/.agents/runtime/handoff/n.md"
+  { printf -- '---\nstatus: active\n%s\n---\n' "$hdr"; cat "$NOSID"; } | wfix "$proj/.agents/runtime/handoff/n.md"
   first=$(ss_out "$home" "$proj" compact sess-0001-n | head -n 1)
   if printf '%s' "$first" | grep -q 'Ты ждёшь:.*w1w1w1'; then
     pass "session_id $variant: HANDOFF stays a candidate, wait list present after compact"
@@ -889,9 +898,9 @@ for variant in dash missing; do
 done
 # Order: own > newest without session_id (with list) > newest foreign (no list).
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
-{ printf -- '---\nstatus: active\nsession_id: —\n---\n'; cat "$NOSID"; } > "$proj/.agents/runtime/handoff/nosid.md"
-{ printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| F | f2f2f2 | запущен |\n'; } > "$proj/.agents/runtime/handoff/foreign.md"
-touch -t 202610091000 "$proj/.agents/runtime/handoff/nosid.md"
+{ printf -- '---\nstatus: active\nsession_id: —\n---\n'; cat "$NOSID"; } | wfix "$proj/.agents/runtime/handoff/nosid.md"
+{ printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| F | f2f2f2 | запущен |\n'; } | wfix "$proj/.agents/runtime/handoff/foreign.md"
+touch -t "$(stamp_days_ago 1)" "$proj/.agents/runtime/handoff/nosid.md"
 first=$(ss_out "$home" "$proj" compact aaaaaaaa-1111 | head -n 1)
 if printf '%s' "$first" | grep -q 'nosid\.md' && printf '%s' "$first" | grep -q 'w1w1w1' && ! printf '%s' "$first" | grep -q 'f2f2f2'; then
   pass "no own HANDOFF: older one without session_id beats a fresher foreign one, with its list"
@@ -900,7 +909,7 @@ else
 fi
 # Prefix length: a file id shorter than 8 chars that merely starts the session id is NOT ours.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
-{ printf -- '---\nstatus: active\nsession_id: abc\n---\n'; cat "$NOSID"; } > "$proj/.agents/runtime/handoff/short.md"
+{ printf -- '---\nstatus: active\nsession_id: abc\n---\n'; cat "$NOSID"; } | wfix "$proj/.agents/runtime/handoff/short.md"
 first=$(ss_out "$home" "$proj" compact abcdef12-3456 | head -n 1)
 if printf '%s' "$first" | grep -q 'short\.md' && ! printf '%s' "$first" | grep -qi 'ждёшь'; then
   pass "session_id shorter than 8 chars matching only by prefix is foreign: no wait list"
@@ -913,7 +922,7 @@ for inp in '' 'not json' '{"source":"compact"}' '{"source":"compact","cwd":"/non
   printf '%s' "$inp" | HOME="$home" "$BASH_BIN" "$SESSIONSTART" >/dev/null 2>&1 || bad_ok=0
 done
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"
-printf -- '---\nstatus: active\ntask: T-1\n| Задание | Статус |\n|---|---|\n| a | b | c | запущен\n| \\\n' > "$proj/.agents/runtime/handoff/z.md"
+printf -- '---\nstatus: active\ntask: T-1\n| Задание | Статус |\n|---|---|\n| a | b | c | запущен\n| \\\n' | wfix "$proj/.agents/runtime/handoff/z.md"
 o=$(ss_out "$home" "$proj" compact s9); [ "$SS_RC" = 0 ] || bad_ok=0
 [ "$bad_ok" = 1 ] && pass "garbage stdin, empty stdin, unknown cwd, broken HANDOFF (no closing ---, skewed table): rc 0" || fail "hook failed on bad input" "rc=$SS_RC"
 # python3 unavailable: first line stays, the list is silently skipped (needs jq for the JSON in/out).
@@ -944,14 +953,14 @@ else
 fi
 # clear without an active HANDOFF: silent, rc 0.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
-printf -- '---\nstatus: closed\n---\n' > "$proj/.agents/runtime/handoff/2026-10-09-c.md"
+printf -- '---\nstatus: closed\n---\n' | wfix "$proj/.agents/runtime/handoff/2026-10-09-c.md"
 o=$(ss_out "$home" "$proj" clear c2)
 [ "$o" = "Сессия: c2 — это значение поля session_id в HANDOFF/реестре." ] && [ "$SS_RC" = 0 ] && pass "clear, only a closed HANDOFF: only the session line, rc 0" || fail "clear without active HANDOFF: unexpected output" "rc=$SS_RC o=$o"
 # clear shares the compact/resume pick: a HANDOFF without session_id beats a fresher foreign one.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
-printf -- '---\nstatus: active\nsession_id: —\n---\n' > "$proj/.agents/runtime/handoff/nosid.md"
-printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n' > "$proj/.agents/runtime/handoff/foreign.md"
-touch -t 202610091000 "$proj/.agents/runtime/handoff/nosid.md"
+printf -- '---\nstatus: active\nsession_id: —\n---\n' | wfix "$proj/.agents/runtime/handoff/nosid.md"
+printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n' | wfix "$proj/.agents/runtime/handoff/foreign.md"
+touch -t "$(stamp_days_ago 1)" "$proj/.agents/runtime/handoff/nosid.md"
 first=$(ss_out "$home" "$proj" clear new-sess-1 | head -n 1)
 if printf '%s' "$first" | grep -q '/pf-resume nosid '; then
   pass "clear: pick order own > no session_id > foreign (shared with compact/resume)"
@@ -971,7 +980,7 @@ else
 fi
 # HANDOFF without session_id («—»): not foreign -> no suffix.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
-{ printf -- '---\nstatus: active\nsession_id: —\n---\n'; cat "$REG"; } > "$proj/.agents/runtime/handoff/d.md"
+{ printf -- '---\nstatus: active\nsession_id: —\n---\n'; cat "$REG"; } | wfix "$proj/.agents/runtime/handoff/d.md"
 first=$(ss_out "$home" "$proj" startup new-sess-3 | head -n 1)
 if printf '%s' "$first" | grep -qF "$STARTUP_HINT" && ! printf '%s' "$first" | grep -q 'другой сессии'; then
   pass "startup, HANDOFF with session_id «—»: hint without the foreign-session suffix"
@@ -1004,7 +1013,7 @@ group "QA 2.0.0: fields from the HANDOFF are clipped (Y3), session line (Ж-5), 
 # most 120 characters (valid UTF-8 — cut by characters, not bytes).
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
 LONG=$(python3 -c 'print("Ж" * 300)')
-printf -- '---\nstatus: active\nsession_id: —\ntask: %s\n---\n| Задание | Статус |\n|---|---|\n| %s | запущен |\n' "$LONG" "$LONG" > "$proj/.agents/runtime/handoff/long.md"
+printf -- '---\nstatus: active\nsession_id: —\ntask: %s\n---\n| Задание | Статус |\n|---|---|\n| %s | запущен |\n' "$LONG" "$LONG" | wfix "$proj/.agents/runtime/handoff/long.md"
 for src in startup compact; do
   o=$(ss_out "$home" "$proj" "$src" sess-clip-1)
   runs=$(printf '%s' "$o" | python3 -c 'import re,sys; print(max(len(m) for m in re.findall("Ж+", sys.stdin.read())))')
@@ -1026,7 +1035,7 @@ done
 # PF_COUNCIL_RUN=1 (a council.sh child CLI): the four hooks print nothing,
 # rc 0, no snapshot — with a control run without the variable that does talk.
 qhome=$(mktempdir); qproj=$(mktempdir); mkdir -p "$qproj/.agents/runtime/handoff"; touch "$qproj/AGENTS.md"
-printf -- '---\nstatus: active\n---\n' > "$qproj/.agents/runtime/handoff/q.md"
+printf -- '---\nstatus: active\n---\n' | wfix "$qproj/.agents/runtime/handoff/q.md"
 qtp="$qhome/q.jsonl"; mk_transcript "$qtp" "claude-opus-5-5" 950000
 q_ss='{"source":"compact","cwd":"'"$qproj"'","session_id":"qsess001"}'
 q_gd='{"session_id":"qsess002","hook_event_name":"UserPromptSubmit","transcript_path":"'"$qtp"'","cwd":"'"$qproj"'"}'
@@ -1149,5 +1158,288 @@ fi
 rc=$?
 [ "$rc" -eq 1 ] && pass "autocheckpoint.sh --session '' (our caller, empty id) -> rc 1 kept" \
   || fail "autocheckpoint.sh empty --session no longer rc 1" "rc=$rc"
+
+
+# ===========================================================================
+group "codex (T-172): PF_HOOK_PLATFORM=codex — plain-text SessionStart, PreCompact block as {\"continue\":false} rc 0, install.sh --codex"
+# ===========================================================================
+# Report T-169: В1 — plain stdout of SessionStart is model context in Codex;
+# В3 — exit 2 in PreCompact is a hook failure there (compaction goes on), the
+# only block is {"continue":false} on stdout with rc 0, parsed strictly (only
+# continue/stopReason/suppressOutput/systemMessage; an extra field drops it).
+cxhome=$(mktempdir); cxproj=$(mktempdir); mkdir -p "$cxproj/.agents"
+cxcopy=$(mktempdir); cp "$PRECOMPACT" "$cxcopy/"     # no autocheckpoint.sh next to it
+CX_PC=$(printf '{"session_id":"cx2","hook_event_name":"PreCompact","trigger":"auto","turn_id":"t1","model":"m","cwd":"%s","transcript_path":"/nonexistent.jsonl"}' "$cxproj")
+# codex_block_ok JSON — 0 when Codex would honour it as a block: an object,
+# continue == false, keys only from the four Codex reads.
+codex_block_ok() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+ok = isinstance(d, dict) and d.get("continue") is False and set(d) <= {"continue", "stopReason", "suppressOutput", "systemMessage"}
+sys.exit(0 if ok else 1)'
+}
+out=$(printf '%s' "$CX_PC" | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$cxcopy/precompact.sh" 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] && codex_block_ok "$out"; then
+  pass "codex: snapshot not written -> rc 0 and a strict {\"continue\":false} block"
+else
+  fail "codex: no strict block on a failed snapshot" "rc=$rc out=$out"
+fi
+# The checker itself must reject what Codex rejects (T-169 gate): a Claude-style
+# extra field, or "async", is not a block.
+if ! codex_block_ok '{"continue":false,"decision":"block"}' && ! codex_block_ok '{"continue":false,"async":true}' && ! codex_block_ok '{"continue":true}'; then
+  pass "codex: block checker rejects extra fields (decision, async) and continue:true"
+else
+  fail "codex: block checker accepts a block Codex would drop"
+fi
+# Same input WITHOUT the label: the Claude path is unchanged — rc 2, empty stdout.
+out=$(printf '%s' "$CX_PC" | HOME="$cxhome" "$BASH_BIN" "$cxcopy/precompact.sh" 2>/dev/null); rc=$?
+[ "$rc" -eq 2 ] && [ -z "$out" ] && pass "codex input without the label -> Claude path: rc 2, empty stdout" \
+  || fail "no label: Claude path changed" "rc=$rc out=$out"
+# Snapshot written (the real hook, autocheckpoint.sh next to it) -> no block, empty stdout.
+out=$(printf '%s' "$CX_PC" | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$PRECOMPACT" 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] && [ -z "$out" ] && ls "$cxproj/.agents/runtime/handoff/"*cx2* >/dev/null 2>&1; then
+  pass "codex: snapshot written -> rc 0, empty stdout, snapshot file in the project"
+else
+  fail "codex: snapshot path" "rc=$rc out=$out handoff=$(ls "$cxproj/.agents/runtime/handoff" 2>/dev/null)"
+fi
+# SessionStart: plain text, first line «Прочитай HANDOFF», not JSON. Files are
+# fresh (wfix stamps them now): the hook skips HANDOFFs older than 7 days.
+cxss=$(mktempdir); ss_proj "$cxss" "$EMPTY"
+out=$(printf '{"session_id":"sess-0001-cx","hook_event_name":"SessionStart","source":"compact","model":"m","permission_mode":"default","transcript_path":null,"cwd":"%s"}' "$cxss" \
+  | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$SESSIONSTART" 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | head -n 1 | grep -q '^Прочитай HANDOFF .*2026-10-09-x\.md' && ! printf '%s' "$out" | grep -q 'hookSpecificOutput'; then
+  pass "codex: SessionStart prints plain «Прочитай HANDOFF …», no JSON"
+else
+  fail "codex: SessionStart output" "rc=$rc out=$out"
+fi
+out=$(printf '{"session_id":"sess-0001-cx","source":"compact","cwd":"%s"}' "$cxss" | HOME="$cxhome" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
+printf '%s' "$out" | grep -q '"hookSpecificOutput"' && pass "SessionStart without the label -> Claude JSON as before" \
+  || fail "SessionStart without the label lost the JSON" "out=$out"
+# install.sh --codex on a temp HOME: 2 of ours appended AFTER Orca, Orca intact,
+# a backup, a second run byte-identical, no Claude settings touched.
+ihome=$(mktempdir); mkdir -p "$ihome/.codex"
+printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":": orca-agent-hook-form=1; orca-hook","timeout":10}]}],"Stop":[{"hooks":[{"type":"command","command":": orca-agent-hook-form=1; orca-stop"}]}]}}' > "$ihome/.codex/hooks.json"
+iout=$(HOME="$ihome" CODEX_HOME='' "$BASH_BIN" "$HOOKS_DIR/install.sh" --codex 2>&1); irc=$?
+res=$(python3 - "$ihome/.codex/hooks.json" "$HOOKS_DIR" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); here = sys.argv[2]
+ss = [h["command"] for g in d["hooks"]["SessionStart"] for h in g["hooks"]]
+pc = [h["command"] for g in d["hooks"]["PreCompact"] for h in g["hooks"]]
+ok = (len(ss) == 2 and "orca-hook" in ss[0] and here + "/sessionstart.sh" in ss[1] and "PF_HOOK_PLATFORM=codex" in ss[1]
+      and len(pc) == 1 and here + "/precompact.sh" in pc[0] and "PF_HOOK_PLATFORM=codex" in pc[0]
+      and [h["command"] for g in d["hooks"]["Stop"] for h in g["hooks"]] == [": orca-agent-hook-form=1; orca-stop"])
+print("ok" if ok else "bad %r %r" % (ss, pc))
+PY
+)
+sha1=$(shasum -a 256 "$ihome/.codex/hooks.json" | cut -d' ' -f1)
+HOME="$ihome" CODEX_HOME='' "$BASH_BIN" "$HOOKS_DIR/install.sh" --codex >/dev/null 2>&1
+sha2=$(shasum -a 256 "$ihome/.codex/hooks.json" | cut -d' ' -f1)
+if [ "$irc" -eq 0 ] && [ "$res" = ok ] && [ "$sha1" = "$sha2" ] && ls "$ihome/.codex/hooks.json.bak-"* >/dev/null 2>&1 \
+   && [ ! -e "$ihome/.claude" ] && [ ! -e "$ihome/.codex/prompts" ] && printf '%s' "$iout" | grep -q '^⏳ человек: в Codex выполнить /hooks и доверить 2 хука pf-handoff · '; then
+  pass "install.sh --codex: 2 hooks after Orca, Orca intact, backup, idempotent, trust line, no Claude/prompts files"
+else
+  fail "install.sh --codex" "rc=$irc res=$res sha1=$sha1 sha2=$sha2 out=$iout"
+fi
+# Broken hooks.json -> rc 1, file untouched.
+bhome=$(mktempdir); mkdir -p "$bhome/.codex"; printf 'garbage{' > "$bhome/.codex/hooks.json"
+HOME="$bhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" --codex >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 1 ] && [ "$(cat "$bhome/.codex/hooks.json")" = 'garbage{' ] && pass "install.sh --codex: invalid hooks.json -> rc 1, file untouched" \
+  || fail "install.sh --codex on invalid JSON" "rc=$rc"
+
+# --- fix round 1 -------------------------------------------------------------
+# Codex subagent: agent_id in PreCompact -> no snapshot, rc 0, empty stdout.
+saproj=$(mktempdir); mkdir -p "$saproj/.agents"
+out=$(printf '{"session_id":"cx-parent","hook_event_name":"PreCompact","trigger":"auto","turn_id":"t1","model":"m","agent_id":"ag-1","agent_type":"worker","cwd":"%s","transcript_path":"/nonexistent.jsonl"}' "$saproj" \
+  | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$PRECOMPACT" 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] && [ -z "$out" ] && [ ! -e "$saproj/.agents/runtime/handoff" ]; then
+  pass "codex: subagent PreCompact (agent_id) -> rc 0, empty stdout, no snapshot"
+else
+  fail "codex: subagent PreCompact wrote a snapshot or printed" "rc=$rc out=$out handoff=$(ls "$saproj/.agents/runtime/handoff" 2>/dev/null)"
+fi
+# Codex fork -> a NEW session_id (no common prefix with any HANDOFF): treated
+# as startup — the list to check, no «продолжи» on a foreign HANDOFF, the new
+# session line; Claude: fork stays silent.
+fkproj=$(mktempdir); ss_proj "$fkproj" "$EMPTY"
+printf -- '---\nstatus: active\nsession_id: other-0002\n---\n' | wfix "$fkproj/.agents/runtime/handoff/2026-10-10-z.md"
+out=$(printf '{"session_id":"zzfork99","hook_event_name":"SessionStart","source":"fork","cwd":"%s"}' "$fkproj" | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
+outs=$(printf '{"session_id":"zzfork99","hook_event_name":"SessionStart","source":"startup","cwd":"%s"}' "$fkproj" | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
+out2=$(printf '{"session_id":"zzfork99","source":"fork","cwd":"%s"}' "$fkproj" | HOME="$cxhome" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
+if [ -n "$out" ] && [ "$out" = "$outs" ] && printf '%s' "$out" | head -n 1 | grep -q '^Активный HANDOFF ' \
+   && ! printf '%s' "$out" | grep -q 'продолжи' && printf '%s' "$out" | grep -q '^Сессия: zzfork99' && [ -z "$out2" ]; then
+  pass "codex: SessionStart fork (new id, two foreign HANDOFFs) -> same as startup, no «продолжи», new session line; without the label fork stays silent"
+else
+  fail "codex: fork" "codex=$out startup=$outs claude=$out2"
+fi
+# Codex rollout: the human's reply reaches the snapshot; Codex's own injected
+# user-role parts (AGENTS.md text, <environment_context>) do not.
+rproj=$(mktempdir); mkdir -p "$rproj/.agents"; rtr="$rproj/rollout.jsonl"
+{
+  printf '%s\n' '{"type":"session_meta","payload":{"id":"cx-r","cwd":"/tmp"}}'
+  printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /tmp INJECTED-AGENTS"},{"type":"input_text","text":"<environment_context>INJECTED-ENV</environment_context>"}]}}'
+  printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"HUMAN-REPLY-7Q сделай чекпоинт"}]}}'
+  printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ASSISTANT-TEXT"}]}}'
+} > "$rtr"
+snap=$(HOME="$cxhome" "$BASH_BIN" "$AUTOCKPT" --session cx-r --cwd "$rproj" --transcript "$rtr" --reason test 2>/dev/null)
+if [ -n "$snap" ] && grep -q 'HUMAN-REPLY-7Q' "$snap" && ! grep -qE 'INJECTED-|ASSISTANT-TEXT' "$snap"; then
+  pass "codex rollout: the human reply is in the snapshot, injected parts and assistant text are not"
+else
+  fail "codex rollout replies" "snap=$snap $(grep -A3 -i 'репли' "$snap" 2>/dev/null | head -5)"
+fi
+# Claude transcript still parsed (no regression of the old branch).
+ctr="$rproj/claude.jsonl"; printf '%s\n' '{"type":"user","message":{"role":"user","content":"CLAUDE-REPLY-3K"}}' > "$ctr"
+snap=$(HOME="$cxhome" "$BASH_BIN" "$AUTOCKPT" --session cl-r --cwd "$rproj" --transcript "$ctr" --reason test 2>/dev/null)
+[ -n "$snap" ] && grep -q 'CLAUDE-REPLY-3K' "$snap" && pass "Claude transcript: reply still in the snapshot" || fail "Claude transcript reply lost" "snap=$snap"
+# install.sh --codex: two runs in one second keep two backups (the first = the
+# original), the file mode is kept, a failed final mv -> rc != 0 and no trust step.
+khome=$(mktempdir); mkdir -p "$khome/.codex"
+printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":": orca-agent-hook-form=1; orca-stop"}]}]}}' > "$khome/.codex/hooks.json"
+cp "$khome/.codex/hooks.json" "$khome/orig.json"; chmod 644 "$khome/.codex/hooks.json"
+HOME="$khome" CODEX_HOME='' "$BASH_BIN" "$HOOKS_DIR/install.sh" --codex >/dev/null 2>&1
+HOME="$khome" CODEX_HOME='' "$BASH_BIN" "$HOOKS_DIR/install.sh" --codex >/dev/null 2>&1
+bk=("$khome/.codex/"hooks.json.bak-*); [ -e "${bk[0]}" ] || bk=()
+nb=${#bk[@]}; first=""; [ "$nb" -gt 0 ] && first=$(basename "${bk[0]}")
+# GNU stat first: `stat -f` there is "file system status" — it prints a block to
+# stdout and exits 1, so a BSD-first chain left that block in $mode (Linux CI red).
+mode=$(stat -c %a "$khome/.codex/hooks.json" 2>/dev/null || stat -f %Lp "$khome/.codex/hooks.json")
+if [ "$nb" = 2 ] && cmp -s "$khome/orig.json" "$khome/.codex/$first" && [ "$mode" = 644 ]; then
+  pass "install.sh --codex: no backup overwritten (2 runs -> 2 backups, the first is the original), mode 644 kept"
+else
+  fail "install.sh --codex backups/mode" "nb=$nb first=$first mode=$mode"
+fi
+mshim=$(mktempdir); printf '#!/bin/sh\nexit 1\n' > "$mshim/mv"; chmod +x "$mshim/mv"
+mhome=$(mktempdir); mkdir -p "$mhome/.codex"; printf '{"hooks":{}}' > "$mhome/.codex/hooks.json"
+mout=$(HOME="$mhome" CODEX_HOME='' PATH="$mshim:$PATH" "$BASH_BIN" "$HOOKS_DIR/install.sh" --codex 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$mhome/.codex/hooks.json")" = '{"hooks":{}}' ] && ! printf '%s' "$mout" | grep -qE 'done\.|⏳ человек|Trust step'; then
+  pass "install.sh --codex: a failed final mv -> rc $rc, file unchanged, no «done» and no trust step"
+else
+  fail "install.sh --codex failed mv reported as success" "rc=$rc out=$mout"
+fi
+
+group "sessionstart: «cwd не проект» only in the workshop (T-180, G4 🟡3)"
+# The same hook copied into two layouts: the workshop canon (skill-library/ next
+# to context-hooks/) and a friend's clone (hooks/ only). A plain folder as cwd.
+wsroot=$(mktempdir); mkdir -p "$wsroot/context-hooks" "$wsroot/skill-library"; cp "$SESSIONSTART" "$wsroot/context-hooks/sessionstart.sh"
+frroot=$(mktempdir); mkdir -p "$frroot/hooks"; cp "$SESSIONSTART" "$frroot/hooks/sessionstart.sh"
+nphome=$(mktempdir); npdir=$(mktempdir)
+npin=$(printf '{"hook_event_name":"SessionStart","source":"startup","cwd":"%s","session_id":"np-0001"}' "$npdir")
+wout=$(printf '%s' "$npin" | HOME="$nphome" CLAUDE_PROJECT_DIR='' "$BASH_BIN" "$wsroot/context-hooks/sessionstart.sh" 2>/dev/null)
+fout=$(printf '%s' "$npin" | HOME="$nphome" CLAUDE_PROJECT_DIR='' "$BASH_BIN" "$frroot/hooks/sessionstart.sh" 2>/dev/null)
+if printf '%s' "$wout" | grep -q 'cwd не проект'; then pass "workshop layout: the warning is printed"; else fail "workshop: no warning" "out=$wout"; fi
+if ! printf '%s' "$fout" | grep -q 'cwd не проект'; then pass "friend layout: no warning (only the session line)"; else fail "friend: warning printed" "out=$fout"; fi
+
+# ===========================================================================
+group "doctor.sh (QA 2.1.0, H2): a registration of a removed script -> WARN with a removal command, rc unchanged"
+# ===========================================================================
+dhome=$(mktempdir); dset="$dhome/s.json"
+python3 - "$dset" "$HOOKS_DIR" <<'PYEOF'
+import json, sys
+p, h = sys.argv[1:3]
+q = lambda s: "'" + s + "'"
+w = lambda n, e="": "if [ -f %s ]; then bash %s%s; else cat >/dev/null; fi" % (q(h + "/" + n), q(h + "/" + n), e)
+d = {"model": "x", "autoCompactWindow": 800000,
+     "statusLine": {"type": "command", "command": "bash " + q(h + "/statusline.sh")},
+     "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": w("context-guard.sh")}]}],
+               "PostToolUse": [{"hooks": [{"type": "command", "command": w("context-guard.sh")}]}],
+               "SessionStart": [{"hooks": [{"type": "command", "command": w("sessionstart.sh")}]}],
+               "PreCompact": [{"hooks": [{"type": "command", "command": w("precompact.sh")}]}],
+               "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": w("secrets-guard.sh")}]},
+                              {"matcher": "Bash", "hooks": [{"type": "command", "command": "bash /opt/foreign/x.sh"}]}]}}
+json.dump(d, open(p, "w"), indent=2)
+PYEOF
+dout=$(CLAUDE_SETTINGS_PATH="$dset" HOME="$dhome" "$BASH_BIN" "$HOOKS_DIR/doctor.sh" 2>&1); drc=$?
+dwarn=$(printf '%s\n' "$dout" | grep '^WARN PreToolUse hook points at a missing file: .*secrets-guard\.sh')
+if [ "$drc" = 0 ] && [ -n "$dwarn" ] && printf '%s' "$dwarn" | grep -q 'no public replacement'; then
+  pass "dead secrets-guard.sh registration -> WARN names it, rc 0"
+else
+  fail "doctor: no WARN for the dead registration" "rc=$drc out=$dout"
+fi
+dcmd=$(printf '%s' "$dwarn" | sed 's/.*Remove the entry: //')
+eval "$dcmd" >/dev/null 2>&1
+if ls "$dset".bak-dead-hook-* >/dev/null 2>&1 && ! grep -q 'secrets-guard' "$dset" && grep -q '/opt/foreign/x.sh' "$dset" && grep -q 'sessionstart.sh' "$dset"; then
+  pass "the printed command drops only that entry (backup made, foreign and our entries kept)"
+else
+  fail "removal command" "cmd=$dcmd file=$(cat "$dset")"
+fi
+dout=$(CLAUDE_SETTINGS_PATH="$dset" HOME="$dhome" "$BASH_BIN" "$HOOKS_DIR/doctor.sh" 2>&1)
+if ! printf '%s' "$dout" | grep -q 'missing file'; then pass "after removal: no WARN"; else fail "WARN after removal" "out=$dout"; fi
+
+# ===========================================================================
+group "doctor.sh (QA 2.1.0, N1): the removal command works for ~/, \$HOME/ and a quoted apostrophe; nothing to remove -> rc 1, file untouched"
+# ===========================================================================
+# Hand-written entries spell the path in many ways; the command must remove the
+# entry whatever the spelling, not only an absolute path without quotes.
+nhome=$(mktempdir); nset="$nhome/s.json"
+python3 - "$nset" "$nhome" <<'PYEOF'
+import json, sys
+p, home = sys.argv[1:3]
+apos = home + "/Mike's x/hooks/secrets-guard.sh"
+qa = "'" + apos.replace("'", "'\\''") + "'"
+forms = ["bash ~/src/pf-handoff/hooks/secrets-guard.sh",
+         'bash "$HOME/src/pf-handoff/hooks/secrets-guard.sh"',
+         "if [ -f %s ]; then bash %s; else cat >/dev/null; fi" % (qa, qa),
+         "bash " + home + "/abs/hooks/secrets-guard.sh"]
+d = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": c} for c in forms]
+                               + [{"type": "command", "command": "bash /opt/foreign/x.sh"}]}],
+               "Stop": [{"hooks": [{"type": "command", "command": forms[0]}]}]}}
+json.dump(d, open(p, "w"), indent=2)
+PYEOF
+nout=$(CLAUDE_SETTINGS_PATH="$nset" HOME="$nhome" "$BASH_BIN" "$HOOKS_DIR/doctor.sh" 2>&1)
+nwarn=$(printf '%s\n' "$nout" | grep 'points at a missing file: .*secrets-guard\.sh')
+nn=$(printf '%s\n' "$nwarn" | grep -c 'Remove the entry: python3')
+if [ "$nn" = 4 ]; then pass "four spellings -> four WARN lines with a removal command"; else fail "doctor: WARN count for four spellings" "n=$nn out=$nout"; fi
+nbad=0
+while IFS= read -r l; do
+  [ -n "$l" ] || continue
+  c=$(printf '%s' "$l" | sed 's/.*Remove the entry: //')
+  r=$(HOME="$nhome" eval "$c" 2>&1) || nbad=$((nbad + 1))
+  printf '%s' "$r" | grep -q '^removed [0-9]* hook entr' || nbad=$((nbad + 1))
+done <<EOF
+$nwarn
+EOF
+if [ "$nbad" = 0 ] && ! grep -q 'secrets-guard' "$nset" && grep -q '/opt/foreign/x.sh' "$nset"; then
+  pass "each printed command removes its entry (rc 0, «removed N»), Stop included; the foreign entry stays"
+else
+  fail "removal by spelling" "bad=$nbad file=$(cat "$nset")"
+fi
+cp "$nset" "$nhome/before.json"
+c=$(printf '%s\n' "$nwarn" | head -1 | sed 's/.*Remove the entry: //')
+r=$(eval "$c" 2>&1); rrc=$?
+if [ "$rrc" != 0 ] && printf '%s' "$r" | grep -q 'nothing removed' && cmp -s "$nset" "$nhome/before.json"; then
+  pass "a second run: rc $rrc, «nothing removed», the file is byte-identical"
+else
+  fail "re-run of the removal command" "rc=$rrc out=$r"
+fi
+nout=$(CLAUDE_SETTINGS_PATH="$nset" HOME="$nhome" "$BASH_BIN" "$HOOKS_DIR/doctor.sh" 2>&1)
+if ! printf '%s' "$nout" | grep -q 'missing file'; then pass "after removal: no WARN for any spelling"; else fail "WARN after removal" "out=$nout"; fi
+
+# ===========================================================================
+group "install.sh --uninstall (QA 2.1.0, H4): only our entries go, foreign kept; Codex-only machine"
+# ===========================================================================
+uhome=$(mktempdir); mkdir -p "$uhome/.codex"
+printf '%s\n' '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"bash /opt/orca/ss.sh"}]}],"PreCompact":[{"matcher":"x","hooks":[{"type":"command","command":"bash /opt/orca/pc.sh"}]}]}}' > "$uhome/.codex/hooks.json"
+cp "$uhome/.codex/hooks.json" "$uhome/foreign.json"
+HOME="$uhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" --codex >/dev/null 2>&1; irc=$?
+[ "$irc" = 0 ] && [ "$(grep -c 'PF_HOOK_PLATFORM' "$uhome/.codex/hooks.json")" -ge 2 ] || fail "--uninstall --codex: the install before it did not work" "rc=$irc"
+HOME="$uhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" --uninstall --codex >/dev/null 2>&1; urc=$?
+if [ "$urc" = 0 ] && [ ! -e "$uhome/.claude/settings.json" ] && ! grep -q 'PF_HOOK_PLATFORM' "$uhome/.codex/hooks.json" \
+   && python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' "$uhome/foreign.json" "$uhome/.codex/hooks.json"; then
+  pass "--uninstall --codex without Claude settings: rc 0, our 2 hooks gone, foreign entries identical"
+else
+  fail "--uninstall --codex" "rc=$urc file=$(cat "$uhome/.codex/hooks.json")"
+fi
+uset="$uhome/s.json"; printf '%s\n' '{"model":"m","hooks":{"Stop":[{"hooks":[{"type":"command","command":"bash /opt/y.sh"}]}]}}' > "$uset"; cp "$uset" "$uhome/foreign2.json"
+CLAUDE_SETTINGS_PATH="$uset" HOME="$uhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" >/dev/null 2>&1; irc=$?
+[ "$irc" = 0 ] && grep -q 'sessionstart.sh' "$uset" || fail "--uninstall (Claude Code): the install before it did not work" "rc=$irc"
+CLAUDE_SETTINGS_PATH="$uset" HOME="$uhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" --uninstall >/dev/null 2>&1; urc=$?
+if [ "$urc" = 0 ] && python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' "$uhome/foreign2.json" "$uset"; then
+  pass "--uninstall (Claude Code): our 4 hooks and statusLine gone, foreign entries identical"
+else
+  fail "--uninstall (Claude Code)" "rc=$urc file=$(cat "$uset")"
+fi
+CLAUDE_SETTINGS_PATH="$uhome/none.json" HOME="$uhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" --uninstall >/dev/null 2>&1 && pass "--uninstall with no settings file: rc 0" || fail "--uninstall, no file: rc != 0"
 
 finish

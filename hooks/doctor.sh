@@ -45,7 +45,8 @@ else
   fail "settings.json is invalid or missing ($SETTINGS_PATH)"
 fi
 
-# 3) it contains all 5 of our entries (statusLine + 4 hooks).
+# 3) it contains all 5 of our entries (statusLine + 4 hooks), and no entry
+# points at a script removed from a pf-handoff clone (WARN, see below).
 # Each registration names a script path. This clone's script -> OK; an
 # EXISTING file elsewhere (canon checkout, another copy, a user's own status
 # line) -> OK as KEPT, with the path: install.sh leaves such wiring alone
@@ -158,6 +159,48 @@ print(verdict("statusLine", [sl.get("command") or ""] if isinstance(sl, dict) el
 for evt, name in (("UserPromptSubmit", "context-guard.sh"), ("PostToolUse", "context-guard.sh"),
                   ("SessionStart", "sessionstart.sh"), ("PreCompact", "precompact.sh")):
     print(verdict(evt, hook_cmds(evt, name), name))
+
+# Dead registrations (QA 2.1.0, H2): a hook in ANY event whose script was
+# removed from a pf-handoff clone (secrets-guard.sh went away in 2.1.0) —
+# Claude Code then runs nothing, or errors on every call, and nobody notices.
+# WARN with a ready command that drops exactly that entry. The command matches
+# the raw command string (not the expanded path), so ~/…, "$HOME/…" and the
+# escaped quote install.sh writes are removed too (QA 2.1.0, N1); it reports how
+# many entries went, backs up under a fresh name and writes nothing (rc 1) when
+# there is nothing to remove.
+import shlex
+DROP = ('import json,os,sys,shutil,time;p,m=sys.argv[1:3];d=json.load(open(p,encoding="utf-8-sig"));h=d.get("hooks") or {};'
+        'C=lambda:sum(len(g.get("hooks") or []) for e in h for g in h[e]);n=C();'
+        '[g.__setitem__("hooks",[x for x in g.get("hooks") or [] if x.get("command")!=m]) for e in h for g in h[e]];'
+        '[h.__setitem__(e,[g for g in h[e] if g.get("hooks")]) for e in list(h)];[h.pop(e) for e in list(h) if not h[e]];n-=C();'
+        'n or sys.exit("nothing removed: no hook entry has exactly this command (already removed?); "+p+" left as is");'
+        'b=p+".bak-dead-hook-"+time.strftime("%Y%m%d-%H%M%S");b=next(b+s for s in [""]+["-%d"%i for i in range(1,999)] if not os.path.exists(b+s));'
+        'shutil.copy2(p,b);json.dump(d,open(p,"w",encoding="utf-8"),indent=2,ensure_ascii=False);'
+        'print("removed %d hook entr%s from %s (backup: %s)"%(n,"y" if n==1 else "ies",p,b))')
+OURS = {"statusline.sh", "context-guard.sh", "sessionstart.sh", "precompact.sh"}
+here_real = os.path.realpath(here)
+seen = set()
+hk = d.get("hooks") if isinstance(d.get("hooks"), dict) else {}
+for evt, arr in hk.items():
+    for item in arr if isinstance(arr, list) else []:
+        for h in (item.get("hooks") or []) if isinstance(item, dict) else []:
+            cmd = (h.get("command") or "") if isinstance(h, dict) else ""
+            for p in cmd_paths(cmd):
+                name = os.path.basename(p)
+                if name in OURS or os.path.exists(p) or cmd in seen:
+                    continue
+                in_clone = os.path.realpath(os.path.dirname(p)) == here_real or pfh_clone(p)
+                if not (name == "secrets-guard.sh" or in_clone):
+                    continue
+                seen.add(cmd)   # one WARN per command: its removal covers every event
+                note = (" — secrets-guard.sh was removed in pf-handoff 2.1.0 and has no public replacement"
+                        if name == "secrets-guard.sh" and in_clone else "")
+                if "\n" in cmd or "\r" in cmd:
+                    fix = "the command spans several lines — delete that entry from %s by hand" % path
+                else:
+                    fix = "python3 -c %s %s %s" % (shlex.quote(DROP), shlex.quote(path), shlex.quote(cmd))
+                print("WARN\t%s hook points at a missing file: %s%s; the hook runs nothing (or errors on every call). Remove the entry: %s"
+                      % (evt, p, note, fix))
 PYEOF
 )"
   if [ -z "$REG_OUT" ]; then
@@ -193,6 +236,11 @@ else
     ok "precompact.sh registered in PreCompact"
   else
     fail "precompact.sh not registered in PreCompact"
+  fi
+  # Dead registrations need python3 to be read exactly; the one known removed
+  # script is still named here (QA 2.1.0, H2).
+  if grep -q "/secrets-guard.sh" "$SETTINGS_PATH" 2>/dev/null && [ ! -f "$SCRIPT_DIR/secrets-guard.sh" ]; then
+    warn "settings.json names secrets-guard.sh — removed in pf-handoff 2.1.0, no public replacement; if that file is gone, the entry runs nothing: remove it (re-run doctor.sh with python3 for a ready command)"
   fi
 fi
 
@@ -264,10 +312,11 @@ print(d.get("autoCompactWindow") or "")
 elif [ "$JSON_READER" = "jq" ]; then
   acw=$(jq -r '.autoCompactWindow // ""' "$SETTINGS_PATH" 2>/dev/null)
 fi
+# WARN never sets FAIL: a clean machine without the setting still installs (T-180, review 🟡6).
 if [ -n "$acw" ]; then
-  ok "autoCompactWindow = $acw tokens (compaction starts there; 800000 = 80% of a 1M window)"
+  ok "autoCompactWindow = $acw tokens (compaction starts there; 800000 = 80% of a 1M window, 180000 = 90% of a 200k one — set per model with /autocompact)"
 else
-  ok "autoCompactWindow unset — compaction at the model's limit (that is the harness default)"
+  warn "autoCompactWindow unset — compaction at the model's limit; recommended 80% for 1M windows (800000), 90% (180000) for 200k — set per model with /autocompact"
 fi
 
 exit "$FAIL"
