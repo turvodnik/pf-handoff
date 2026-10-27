@@ -4,6 +4,31 @@
 
 Semver: breaking changes (HANDOFF file format, state file names, skill contracts, install scheme) = major; new features = minor; fixes = patch.
 
+## [2.1.1] — 2026-10-23
+
+Fixes from an independent full review of 2.1.0. The defects were already present in 2.0.1; none is a regression of 2.1.0.
+
+### Upgrade notes
+
+- **A HANDOFF is yours only by the full session id.** The start hook's last line prints the full id (`Сессия: <full id>`); `session_id` in a HANDOFF holds that full value and is compared exactly. The compatibility below has a price: a single old 8-character file is accepted by every session whose id starts with those 8 characters — that is why 2.1.1 stores the full id.
+- **A HANDOFF without `session_id` (or with `—`) is no longer continued automatically after a compaction — a deliberate reversal of the 2.0 decision.** Such a file is usually written by a session without the start hook (Codex before `/hooks` → trust, Antigravity, Grok), i.e. by another session, and 2.1.0 told any compacted session to continue it and wait for its jobs. Now it is shown as a reference: no "continue", no wait list. If the file is yours, tell the agent "continue": the next checkpoint writes the full id from the `Сессия:` line, and auto-resume comes back. In Codex, trust the hooks (`/hooks`) — otherwise there is no `Сессия:` line. A new chat has a different session id: a HANDOFF picked up with `/pf-resume` takes the new full id right away (`pf-resume` step 4).
+- **Old 8-character values from 2.1.0** are accepted in Claude Code while the prefix is unambiguous; under `PF_HOOK_PLATFORM=codex` an old 8-character value is never yours: a Codex session id is a UUIDv7 that starts with a timestamp (steps of about 65 seconds), so sessions started within the same minute share the first 8 characters. `wait-guard` (pf-workflow) is not installed into Codex, so its compatibility branch does not touch Codex. A session started before the update sees its full id at its next compaction or resume; from its next checkpoint on the full id is in the HANDOFF. In write claims (`claims.md`) keep `sid:<8 hex>` — do not put the full id there.
+### Changed
+
+- **One rule for who writes the HANDOFF** (`pf-handoff` skill, «Milestone handoff»; the context rules): the session that owns the shared state — the orchestrator, or the only agent of the session. A packet executor under an orchestrator does not create or rewrite a HANDOFF; its progress goes into the packet «Результат». A standalone executor with no orchestrator is the only agent of its session and keeps its own HANDOFF.
+
+### Fixed
+
+- **The automatic snapshot was never used for recovery.** `sessionstart.sh` now points a compacted or resumed session without a HANDOFF of its own at its own latest snapshot (`<date>-auto-<full id>.md` in the project or in `~/.claude/context-state/handoff/`, at most 7 days old; ownership by the exact file name): «Механический снимок этой сессии перед сжатием: <path> — это не HANDOFF: сверь с git и пакетами». `pf-resume` reads it as a reference and reconciles it with git and the packets.
+- **A Claude Code `fork` (`--fork-session`) got no session line of its own** and could copy the parent's id from the inherited history. A fork is now treated as a fresh start on every platform, with its own `Сессия:` line.
+- **Two active HANDOFFs of one session were silently reduced to the newest.** Both are now named: continue the newest, close or merge the other.
+- **After a compaction the agent could pick up another session's task.** With no HANDOFF of its own, `sessionstart.sh` told it to read the newest foreign file "and continue". Now a session without its own HANDOFF gets the newest one only as a reference: no order to continue and no list of foreign jobs. Its own HANDOFF is restored as before.
+- **Two sessions whose ids share the first 8 characters took each other's HANDOFF.** The start line printed only 8 characters and the comparison accepted a prefix. Now the full id is printed and compared exactly (an id with unexpected characters or longer than 128 is not printed at all rather than shortened); for the old 8-character values see the upgrade notes.
+- **The fallback context reading froze for up to 5 minutes.** When the status line had not reported, `context-guard.sh` estimated the fill from the transcript and stored it; for the next 300 seconds it took its own record for a fresh measurement, so a jump 41 % → 80 % gave no warning. The guard's own record is now marked (`usage_src: "transcript"`) and never counts as a fresh measurement; the window it learned and the announced threshold are kept, so nothing repeats; if the transcript has no usage for a moment right after the guard's own reading, that reading is kept instead of dropping to 0 %.
+- **The automatic snapshot copied the human's last turns word for word and could end up in git.** The snapshot now keeps only facts and pointers: how many human turns the transcript tail holds and the transcript path, never their text. The file is `0600`, its directory `0700`. The hook checks that the snapshot is really ignored by git (`git check-ignore`); if an existing `.gitignore` is not enough (e.g. it only lists `*.tmp`), it adds a narrow rule to the repository's local `.git/info/exclude` without touching your `.gitignore` files, and if even that does not help, the snapshot goes to the emergency directory (`~/.claude/context-state/handoff`), which gets the same check.
+- **Under macOS system bash 3.2 the reference line after a compaction printed shell code instead of the owner label** («another session» / «owner not confirmed» / «owner not stated»); the label is now computed before the line. **The snapshot hook glued its comment to the last rule of `.git/info/exclude` when the file lacked a final newline**, which silently disabled the user's rule; a newline is added first. The hook also no longer changes the mode of a HANDOFF directory that is a symlink.
+- **A second `install.sh` run in the same second overwrote the settings backup.** The backup name had only a one-second timestamp, so the second copy (already patched) replaced the first, and the original `settings.json` stayed in no backup. The installer now picks a free name (`.bak-<time>-1`, `-2`, …), as the Codex branch already did.
+
 ## [2.1.0] — 2026-10-22
 
 ### Upgrade notes

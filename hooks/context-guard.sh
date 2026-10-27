@@ -209,12 +209,12 @@ print("\x1f".join([str(d.get("session_id") or ""), str(d.get("hook_event_name") 
   state_file="$state_dir/$session_id.json"
 
   # Значения, которые в итоге пойдут в формулу/сообщение.
-  local pct="" window="" used_tokens="" announced=0
-  local s_pct="null" s_window="null" s_tokens="null" s_updated="null" s_announced=0 s_wguess=0 s_sver=0
+  local pct="" window="" used_tokens="" announced=0 own_recent=0
+  local s_pct="null" s_window="null" s_tokens="null" s_updated="null" s_announced=0 s_wguess=0 s_sver=0 s_usrc=""
 
   if [ -f "$state_file" ]; then
     if [ "$has_jq" = 1 ]; then
-      row=$(jq -r '[(.pct // "null"), (.window // "null"), (.input_tokens // "null"), (.updated // "null"), (.announced // 0), (.window_guess // 0), (.state_version // 0)] | map(tostring) | map(gsub("[\u0000-\u001F\u007F]"; " ")) | join("\t")' "$state_file" 2>/dev/null)
+      row=$(jq -r '[(.pct // "null"), (.window // "null"), (.input_tokens // "null"), (.updated // "null"), (.announced // 0), (.window_guess // 0), (.state_version // 0), (.usage_src // "")] | map(tostring) | map(gsub("[\u0000-\u001F\u007F]"; " ")) | join("\t")' "$state_file" 2>/dev/null)
     else
       row=$(python3 -c '
 import json, sys, re
@@ -224,11 +224,11 @@ except Exception:
     d = {}
 def g(v):
     return "null" if v is None else v
-row = [str(g(d.get("pct"))), str(g(d.get("window"))), str(g(d.get("input_tokens"))), str(g(d.get("updated"))), str(d.get("announced") or 0), str(d.get("window_guess") or 0), str(d.get("state_version") or 0)]
+row = [str(g(d.get("pct"))), str(g(d.get("window"))), str(g(d.get("input_tokens"))), str(g(d.get("updated"))), str(d.get("announced") or 0), str(d.get("window_guess") or 0), str(d.get("state_version") or 0), str(d.get("usage_src") or "")]
 print("\t".join(re.sub(r"[\x00-\x1f\x7f]", " ", x) for x in row))
 ' "$state_file" 2>/dev/null)
     fi
-    IFS=$'\t' read -r s_pct s_window s_tokens s_updated s_announced s_wguess s_sver <<< "$row"
+    IFS=$'\t' read -r s_pct s_window s_tokens s_updated s_announced s_wguess s_sver s_usrc <<< "$row"
     [ -z "${s_announced:-}" ] && s_announced=0
     [ "${s_wguess:-0}" = 1 ] || s_wguess=0
     # A state without state_version: 2 was written by v1.10.0 or older, whose
@@ -246,8 +246,15 @@ print("\t".join(re.sub(r"[\x00-\x1f\x7f]", " ", x) for x in row))
       # A FRESH state is taken as is only in the new schema: a v1.10.0 state
       # may hold that guard's alias guess (200000 for `opus`) — it goes to the
       # fallback below like a stale one (QA 2.0.0, N2, fix round 1).
-      if [ "$age" -le 300 ] 2>/dev/null && [ "$s_sver" -ge 2 ]; then
+      # A state this guard wrote itself from the transcript (usage_src:
+      # "transcript") is not an external measurement: taken as fresh, it froze
+      # the reading for 300 s — 41 % stayed 41 % while the context grew to 80 %
+      # (Codex review R04). Only the status line's state (no usage_src) is
+      # fresh; the guard's own record keeps only its window and announced.
+      if [ "$age" -le 300 ] 2>/dev/null && [ "$s_sver" -ge 2 ] && [ -z "${s_usrc:-}" ]; then
         pct="$s_pct"; window="$s_window"; used_tokens="$s_tokens"
+      elif [ "$age" -le 300 ] 2>/dev/null && [ "$s_sver" -ge 2 ]; then
+        own_recent=1
       fi
     fi
     announced="$s_announced"
@@ -260,6 +267,15 @@ print("\t".join(re.sub(r"[\x00-\x1f\x7f]", " ", x) for x in row))
   IFS=$'\t' read -r tu_top tu_corr <<< "$(transcript_usage "${transcript_path:-}" "$has_jq")"
   case "${tu_top:-}" in ''|*[!0-9]*) tu_top=""; tu_corr="" ;; esac
   case "${tu_corr:-}" in ''|*[!0-9]*) tu_top=""; tu_corr="" ;; esac
+
+  # The transcript has no usage right now (unreadable, rotated, not written
+  # yet) but the guard measured it itself within 300 s: keep that reading —
+  # 0 tokens would reset the announced threshold and look like a clean window
+  # (Codex review of T-200, P2).
+  local own_kept=0
+  if [ -z "$pct" ] && [ "$own_recent" = 1 ] && [ -z "$tu_corr" ]; then
+    pct="$s_pct"; window="$s_window"; used_tokens="$s_tokens"; own_kept=1
+  fi
 
   local fallback_used=0 window_src="statusline" model_name=""
   if [ -z "$pct" ]; then
@@ -399,7 +415,7 @@ print("\t".join(re.sub(r"[\x00-\x1f\x7f]", " ", x) for x in row))
     if [ "$fallback_used" = 1 ]; then
       case "$window_src" in state) out_wguess=0 ;; *) out_wguess=1 ;; esac
     fi
-    write_state "$state_dir" "$state_file" "$has_jq" "$fallback_used" "$out_announced" "$pct" "$window" "$used_tokens" "$s_pct" "$s_window" "$s_tokens" "$s_updated" "$out_wguess"
+    write_state "$state_dir" "$state_file" "$has_jq" "$fallback_used" "$out_announced" "$pct" "$window" "$used_tokens" "$s_pct" "$s_window" "$s_tokens" "$s_updated" "$out_wguess" "$own_kept"
   fi
   return 0
 }
@@ -416,6 +432,10 @@ print(json.dumps({"hookSpecificOutput": {"hookEventName": os.environ["EAC_EVENT"
   fi
 }
 
+# The guard's own transcript reading keeps its mark (usage_src) on every
+# rewrite: a fresh reading (fallback) and the kept recent one (own_kept, the
+# P2 branch above — written when e.g. CONTEXT_GUARD_THRESHOLDS changed within
+# 300 s) alike; without it the next call would take it for the status line's.
 # write_state — точечно обновляет announced, сохраняя остальные поля состояния.
 # Если использовался fallback (state не было/устарело) — пишем свежие
 # pct/window/input_tokens/updated; иначе — переносим их из уже прочитанного
@@ -423,7 +443,7 @@ print(json.dumps({"hookSpecificOutput": {"hookEventName": os.environ["EAC_EVENT"
 write_state() {
   local state_dir="$1" state_file="$2" has_jq="$3" fallback_used="$4" ann="$5"
   local fresh_pct="$6" fresh_window="$7" fresh_used="$8"
-  local s_pct="$9" s_window="${10}" s_tokens="${11}" s_updated="${12}" wguess="${13:-0}"
+  local s_pct="$9" s_window="${10}" s_tokens="${11}" s_updated="${12}" wguess="${13:-0}" own_kept="${14:-0}"
   local out_pct out_window out_tokens out_updated tmp
 
   if [ "$fallback_used" = 1 ]; then
@@ -438,17 +458,20 @@ write_state() {
   if [ "$has_jq" = 1 ]; then
     jq -n --argjson pct "$out_pct" --argjson window "$out_window" --argjson input_tokens "$out_tokens" \
           --argjson updated "$out_updated" --argjson announced "$ann" --argjson wguess "$wguess" \
-      '{pct: $pct, window: $window, input_tokens: $input_tokens, updated: $updated, announced: $announced, state_version: 2} + (if $wguess == 1 then {window_guess: 1} else {} end)' \
+      --arg usrc "$( [ "$fallback_used" = 1 ] || [ "$own_kept" = 1 ] && echo transcript )" \
+      '{pct: $pct, window: $window, input_tokens: $input_tokens, updated: $updated, announced: $announced, state_version: 2} + (if $wguess == 1 then {window_guess: 1} else {} end) + (if $usrc != "" then {usage_src: $usrc} else {} end)' \
       > "$tmp" 2>/dev/null
   else
     python3 -c '
 import json, sys
-p, w, t, u, a, g = sys.argv[1:7]
+p, w, t, u, a, g, f = sys.argv[1:8]
 d = {"pct": int(p), "window": int(w), "input_tokens": int(t), "updated": int(u), "announced": int(a), "state_version": 2}
 if g == "1":
     d["window_guess"] = 1
+if f == "1":
+    d["usage_src"] = "transcript"
 print(json.dumps(d))
-' "$out_pct" "$out_window" "$out_tokens" "$out_updated" "$ann" "$wguess" > "$tmp" 2>/dev/null
+' "$out_pct" "$out_window" "$out_tokens" "$out_updated" "$ann" "$wguess" "$( [ "$fallback_used" = 1 ] || [ "$own_kept" = 1 ] && echo 1 )" > "$tmp" 2>/dev/null
   fi
   if [ -s "$tmp" ]; then
     mv -f "$tmp" "$state_file"

@@ -36,6 +36,13 @@ fail() {
   echo "FAIL  $1"; [ -n "${2:-}" ] && echo "      $2"
   FAIL_LABELS+=("[$CURRENT_GROUP] $1")
 }
+# 2.1.1 (re-gate 🔴-1): the owner label in the reference line must be EXACT and
+# free of shell code (a `$(case … foreign) …)` inside a double-quoted string
+# leaks as text under bash 3.2). Usage: ref_label_ok "<first line>" "<label>".
+ref_label_ok() {
+  printf '%s' "$1" | grep -qF ", $2): не продолжай его без решения человека." \
+    && ! printf '%s' "$1" | grep -qE 'echo|;;|esac'
+}
 finish() {
   if [ -n "$CURRENT_GROUP" ]; then GROUP_SUMMARY+=("$CURRENT_GROUP: $GROUP_PASS/$((GROUP_PASS + GROUP_FAIL))"); fi
   echo; echo "=== SUMMARY ==="
@@ -758,10 +765,11 @@ EOT
 EMPTY=$(mktempdir)/empty.md; : > "$EMPTY"
 proj=$(mktempdir); home=$(mktempdir); ss_proj "$proj" "$REG"
 printf '2026-10-09T20:00 sess-0001-s1 manual\n' > "$(mkdir -p "$home/.claude/context-state"; echo "$home/.claude/context-state/compacts.log")"
-for case_src in "compact:sess-0001-s1" "compact:sess-0001-s2" "startup:sess-0001-s3" "resume:sess-0001-s4"; do
-  src=${case_src%%:*}; sid=${case_src##*:}
+# 2.1.1 (Codex R02): the session id equals the HANDOFF's session_id exactly.
+for src in compact startup resume; do
+  sid=sess-0001
   o=$(ss_out "$home" "$proj" "$src" "$sid"); first=$(printf '%s\n' "$o" | head -n 1)
-  label="$src ($sid$([ "$sid" = sess-0001-s1 ] && echo ', manual compact log'))"
+  label="$src ($sid)"
   if [ "$src" = startup ]; then
     # QA 2.0.0 Y3: on a fresh startup only a list entry with the pointer — no «продолжи».
     if [ "$SS_RC" = 0 ] && printf '%s' "$first" | grep -q '^Активный HANDOFF .*2026-10-09-x\.md — /pf-resume 2026-10-09-x (источник: startup' \
@@ -787,7 +795,7 @@ for case_src in "compact:sess-0001-s1" "compact:sess-0001-s2" "startup:sess-0001
   fi
 done
 # Exactly three entries on the first line (B, D, E).
-o=$(ss_out "$home" "$proj" compact sess-0001-s2); n=$(printf '%s\n' "$o" | head -n 1 | sed 's/.*Ты ждёшь: //' | awk -F'; ' '{print NF}')
+o=$(ss_out "$home" "$proj" compact sess-0001); n=$(printf '%s\n' "$o" | head -n 1 | sed 's/.*Ты ждёшь: //' | awk -F'; ' '{print NF}')
 [ "$n" = 3 ] && pass "wait list has exactly 3 entries" || fail "wait list entry count" "n=$n o=$o"
 # Old behaviour is gone.
 if ! printf '%s' "$o" | grep -qE 'из сводки компакта|Компакт выполнен вручную|/pf-resume'; then
@@ -798,7 +806,7 @@ fi
 # Only done / НЕ запущен rows -> first line, no «Ты ждёшь».
 printf '| Задание | Субагент | Статус |\n|---|---|---|\n| A | d4e5f6 | done |\n| C | g7h8i9 | НЕ запущен |\n' > "$REG.2"
 proj=$(mktempdir); ss_proj "$proj" "$REG.2"
-o=$(ss_out "$home" "$proj" compact sess-0001-s5)
+o=$(ss_out "$home" "$proj" compact sess-0001)
 if [ "$SS_RC" = 0 ] && printf '%s' "$o" | head -n 1 | grep -q '^Прочитай HANDOFF ' && ! printf '%s' "$o" | grep -qi 'ждёшь'; then
   pass "registry without running rows: «Прочитай HANDOFF» present, no wait list"
 else
@@ -819,7 +827,7 @@ proj=$(mktempdir); mkdir -p "$proj/.agents"; o=$(ss_out "$home" "$proj" compact 
 proj=$(mktempdir); ss_proj "$proj" "$EMPTY"
 printf -- '---\nstatus: active\n---\n' | wfix "$proj/.agents/runtime/handoff/2026-10-08-y.md"
 touch -t "$(stamp_days_ago 2)" "$proj/.agents/runtime/handoff/2026-10-08-y.md" 2>/dev/null
-o=$(ss_out "$home" "$proj" resume sess-0001-s8)
+o=$(ss_out "$home" "$proj" resume sess-0001)
 if printf '%s' "$o" | head -n 1 | grep -q '2026-10-09-x\.md' && printf '%s' "$o" | sed -n '2,$p' | grep -q 'Ещё активный HANDOFF: .*2026-10-08-y\.md'; then
   pass "two active HANDOFFs: newest on line 1, the other below"
 else
@@ -846,7 +854,7 @@ cat > "$MID" <<'EOT'
 | S2 | запущен | s2s2s2 | note | extra |
 EOT
 proj=$(mktempdir); ss_proj "$proj" "$MID"
-first=$(ss_out "$home" "$proj" compact sess-0001-m1 | head -n 1)
+first=$(ss_out "$home" "$proj" compact sess-0001 | head -n 1)
 if printf '%s' "$first" | grep -q 'A2 .*a2a2a2' && printf '%s' "$first" | grep -q 's2s2s2' \
    && ! printf '%s' "$first" | grep -qE 'd2d2d2|n2n2n2'; then
   pass "«Статус» in the middle: id after the status column is in the list (a); shifted row is checked and listed (b); header-found column (c)"
@@ -855,22 +863,23 @@ else
 fi
 # Own HANDOFF by session_id (compact/resume); a fresher foreign HANDOFF is not ours.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
-printf -- '---\nstatus: active\nsession_id: aaaaaaaa-1111  # моя\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| OWN | own111 | запущен |\n' | wfix "$proj/.agents/runtime/handoff/own.md"
+printf -- '---\nstatus: active\nsession_id: aaaaaaaa-1111-full  # моя\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| OWN | own111 | запущен |\n' | wfix "$proj/.agents/runtime/handoff/own.md"
 printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| FOREIGN | for222 | запущен |\n' | wfix "$proj/.agents/runtime/handoff/foreign.md"
 touch -t "$(stamp_days_ago 1)" "$proj/.agents/runtime/handoff/own.md"
 for src in compact resume; do
   o=$(ss_out "$home" "$proj" "$src" aaaaaaaa-1111-full); first=$(printf '%s\n' "$o" | head -n 1)
   if printf '%s' "$first" | grep -q 'handoff/own\.md' && printf '%s' "$first" | grep -q 'own111' \
      && ! printf '%s' "$first" | grep -q 'for222' && printf '%s' "$o" | sed -n '2,$p' | grep -q 'foreign\.md'; then
-    pass "$src: own HANDOFF (session_id, comment after value) first with own ids; fresher foreign one only below"
+    pass "$src: own HANDOFF (exact session_id, comment after value) first with own ids; fresher foreign one only below"
   else
     fail "$src: own HANDOFF not preferred" "o=$o"
   fi
 done
-# No own HANDOFF: newest active, but no wait list (foreign subagents).
+# No own HANDOFF (Codex R01): newest active only as a reference — no «продолжи», no wait list.
 o=$(ss_out "$home" "$proj" compact zzzzzzzz-9999); first=$(printf '%s\n' "$o" | head -n 1)
-if printf '%s' "$first" | grep -q 'foreign\.md' && ! printf '%s' "$first" | grep -qi 'ждёшь'; then
-  pass "compact without own HANDOFF: newest active, no «Ты ждёшь»"
+if printf '%s' "$first" | grep -q '^Своего HANDOFF у этой сессии нет.*foreign\.md' && ref_label_ok "$first" 'другой сессии' \
+   && ! printf '%s' "$o" | grep -qiE 'ждёшь|и продолжи|for222|own111'; then
+  pass "compact without own HANDOFF: newest active as a reference, no «продолжи», no foreign wait list"
 else
   fail "compact without own HANDOFF" "o=$o"
 fi
@@ -881,31 +890,33 @@ if printf '%s' "$first" | grep -q 'foreign\.md' && printf '%s' "$first" | grep -
 else
   fail "startup selection changed" "o=$o"
 fi
-# Fix round 2: a HANDOFF without session_id (field missing or «—», the pf-handoff
-# template default) is NOT foreign — it keeps its wait list after compact/resume.
+# 2.1.1 (Codex R01, replaces T-165 fix round 2): a HANDOFF without session_id
+# (field missing or «—») has no proven owner — a reference only after
+# compact/resume: no «продолжи», no wait list.
 NOSID=$(mktempdir)/nosid.md
 printf '| Задание | Субагент | Статус |\n|---|---|---|\n| W | w1w1w1 | запущен |\n' > "$NOSID"
 for variant in dash missing; do
   proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
   if [ "$variant" = dash ]; then hdr='session_id: —'; else hdr='task: T-1'; fi
   { printf -- '---\nstatus: active\n%s\n---\n' "$hdr"; cat "$NOSID"; } | wfix "$proj/.agents/runtime/handoff/n.md"
-  first=$(ss_out "$home" "$proj" compact sess-0001-n | head -n 1)
-  if printf '%s' "$first" | grep -q 'Ты ждёшь:.*w1w1w1'; then
-    pass "session_id $variant: HANDOFF stays a candidate, wait list present after compact"
+  first=$(ss_out "$home" "$proj" compact sess-0001 | head -n 1)
+  if printf '%s' "$first" | grep -q '^Своего HANDOFF у этой сессии нет' && ref_label_ok "$first" 'владелец не указан' \
+     && ! printf '%s' "$first" | grep -qE 'w1w1w1|ждёшь|и продолжи'; then
+    pass "session_id $variant: no proven owner -> reference only after compact, no wait list"
   else
-    fail "session_id $variant lost the wait list" "first=$first"
+    fail "session_id $variant treated as own" "first=$first"
   fi
 done
-# Order: own > newest without session_id (with list) > newest foreign (no list).
+# No own HANDOFF: neither the older one without session_id nor a fresher foreign one is continued.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
 { printf -- '---\nstatus: active\nsession_id: —\n---\n'; cat "$NOSID"; } | wfix "$proj/.agents/runtime/handoff/nosid.md"
 { printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| F | f2f2f2 | запущен |\n'; } | wfix "$proj/.agents/runtime/handoff/foreign.md"
 touch -t "$(stamp_days_ago 1)" "$proj/.agents/runtime/handoff/nosid.md"
 first=$(ss_out "$home" "$proj" compact aaaaaaaa-1111 | head -n 1)
-if printf '%s' "$first" | grep -q 'nosid\.md' && printf '%s' "$first" | grep -q 'w1w1w1' && ! printf '%s' "$first" | grep -q 'f2f2f2'; then
-  pass "no own HANDOFF: older one without session_id beats a fresher foreign one, with its list"
+if printf '%s' "$first" | grep -q '^Своего HANDOFF у этой сессии нет' && ! printf '%s' "$first" | grep -qE 'w1w1w1|f2f2f2|и продолжи'; then
+  pass "no own HANDOFF: no-session_id and foreign HANDOFFs both reference only, no wait list"
 else
-  fail "order own > no-session_id > foreign" "first=$first"
+  fail "no own HANDOFF: something continued" "first=$first"
 fi
 # Prefix length: a file id shorter than 8 chars that merely starts the session id is NOT ours.
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
@@ -929,7 +940,7 @@ o=$(ss_out "$home" "$proj" compact s9); [ "$SS_RC" = 0 ] || bad_ok=0
 if command -v jq >/dev/null 2>&1; then
   shim=$(mktempdir); printf '#!/bin/sh\nexit 127\n' > "$shim/python3"; chmod +x "$shim/python3"
   proj=$(mktempdir); ss_proj "$proj" "$REG"
-  o=$(printf '{"source":"compact","cwd":"%s","session_id":"sess-0001-s10"}' "$proj" | HOME="$home" PATH="$shim:$PATH" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext' | head -n 1)
+  o=$(printf '{"source":"compact","cwd":"%s","session_id":"sess-0001"}' "$proj" | HOME="$home" PATH="$shim:$PATH" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext' | head -n 1)
   if printf '%s' "$o" | grep -q '^Прочитай HANDOFF ' && ! printf '%s' "$o" | grep -qi 'ждёшь'; then
     pass "python3 unavailable: «Прочитай HANDOFF» stays, wait list silently skipped"
   else
@@ -956,14 +967,14 @@ proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS
 printf -- '---\nstatus: closed\n---\n' | wfix "$proj/.agents/runtime/handoff/2026-10-09-c.md"
 o=$(ss_out "$home" "$proj" clear c2)
 [ "$o" = "Сессия: c2 — это значение поля session_id в HANDOFF/реестре." ] && [ "$SS_RC" = 0 ] && pass "clear, only a closed HANDOFF: only the session line, rc 0" || fail "clear without active HANDOFF: unexpected output" "rc=$SS_RC o=$o"
-# clear shares the compact/resume pick: a HANDOFF without session_id beats a fresher foreign one.
+# clear: own HANDOFF first; without one — the newest (a pointer either way).
 proj=$(mktempdir); mkdir -p "$proj/.agents/runtime/handoff"; touch "$proj/AGENTS.md"
 printf -- '---\nstatus: active\nsession_id: —\n---\n' | wfix "$proj/.agents/runtime/handoff/nosid.md"
 printf -- '---\nstatus: active\nsession_id: bbbbbbbb-2222\n---\n' | wfix "$proj/.agents/runtime/handoff/foreign.md"
 touch -t "$(stamp_days_ago 1)" "$proj/.agents/runtime/handoff/nosid.md"
 first=$(ss_out "$home" "$proj" clear new-sess-1 | head -n 1)
-if printf '%s' "$first" | grep -q '/pf-resume nosid '; then
-  pass "clear: pick order own > no session_id > foreign (shared with compact/resume)"
+if printf '%s' "$first" | grep -q '/pf-resume foreign '; then
+  pass "clear without own HANDOFF: pointer to the newest"
 else
   fail "clear pick order" "first=$first"
 fi
@@ -971,7 +982,7 @@ fi
 # detached processes (council.sh --wait / kill -0); never «Ты ждёшь», never a bare «не жди».
 STARTUP_HINT='Субагенты закрытой сессии не вернутся — сверь статусы пакетов; маркер или PID council проверь через `council.sh --wait` / `kill -0`; чужие задания не перезапускай.'
 proj=$(mktempdir); ss_proj "$proj" "$REG"
-o=$(ss_out "$home" "$proj" startup sess-0001-st); first=$(printf '%s\n' "$o" | head -n 1)
+o=$(ss_out "$home" "$proj" startup sess-0001); first=$(printf '%s\n' "$o" | head -n 1)
 if printf '%s' "$first" | grep -qF 'Запущены по реестру прошлой сессии: ' && printf '%s' "$first" | grep -q 'a1b2c3' \
    && printf '%s' "$first" | grep -qF "$STARTUP_HINT" && ! printf '%s' "$o" | grep -qE 'ждёшь|не жди|другой сессии'; then
   pass "startup (own / no session_id): «Запущены по реестру…» + council.sh --wait / kill -0 hint, no «Ты ждёшь», no «не жди», no foreign suffix"
@@ -998,7 +1009,7 @@ else
 fi
 # compact and resume keep «Ты ждёшь».
 for src in compact resume; do
-  first=$(ss_out "$home" "$proj" "$src" sess-0001-k | head -n 1)
+  first=$(ss_out "$home" "$proj" "$src" sess-0001 | head -n 1)
   if printf '%s' "$first" | grep -q 'Ты ждёшь: .*a1b2c3' && ! printf '%s' "$first" | grep -qE 'Запущены по реестру|другой сессии'; then
     pass "$src: «Ты ждёшь» kept"
   else
@@ -1023,15 +1034,19 @@ for src in startup compact; do
     fail "$src: field from the HANDOFF not clipped" "runs=$runs"
   fi
 done
-# Session line: first 8 characters of the hook input's session_id, last line, on every source.
+# Session line: the FULL session_id of the hook input (2.1.1, Codex R02), last line, on every source.
 for src in startup resume compact clear; do
   last=$(ss_out "$home" "$proj" "$src" "abcdef12-3456-7890" | tail -n 1)
-  if [ "$last" = "Сессия: abcdef12 — это значение поля session_id в HANDOFF/реестре." ]; then
-    pass "$src: last line = «Сессия: abcdef12 — …»"
+  if [ "$last" = "Сессия: abcdef12-3456-7890 — это значение поля session_id в HANDOFF/реестре." ]; then
+    pass "$src: last line = «Сессия: abcdef12-3456-7890 — …» (full id)"
   else
     fail "$src: session line missing" "last=$last"
   fi
 done
+# A value that is not entirely safe or is too long is not printed at all — a cleaned or cut id would be a wrong one.
+long_sid=$(python3 -c 'print("a" * 129)')
+bad1=$(ss_out "$home" "$proj" compact 'abc$(id)def' | grep -c '^Сессия:'); bad2=$(ss_out "$home" "$proj" compact "$long_sid" | grep -c '^Сессия:')
+[ "$bad1" = 0 ] && [ "$bad2" = 0 ] && pass "session line: an unsafe or 129-character id is not printed (no shortened/cleaned id)" || fail "session line printed a cleaned/cut id" "unsafe=$bad1 long=$bad2"
 # PF_COUNCIL_RUN=1 (a council.sh child CLI): the four hooks print nothing,
 # rc 0, no snapshot — with a control run without the variable that does talk.
 qhome=$(mktempdir); qproj=$(mktempdir); mkdir -p "$qproj/.agents/runtime/handoff"; touch "$qproj/AGENTS.md"
@@ -1209,14 +1224,14 @@ fi
 # SessionStart: plain text, first line «Прочитай HANDOFF», not JSON. Files are
 # fresh (wfix stamps them now): the hook skips HANDOFFs older than 7 days.
 cxss=$(mktempdir); ss_proj "$cxss" "$EMPTY"
-out=$(printf '{"session_id":"sess-0001-cx","hook_event_name":"SessionStart","source":"compact","model":"m","permission_mode":"default","transcript_path":null,"cwd":"%s"}' "$cxss" \
+out=$(printf '{"session_id":"sess-0001","hook_event_name":"SessionStart","source":"compact","model":"m","permission_mode":"default","transcript_path":null,"cwd":"%s"}' "$cxss" \
   | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$SESSIONSTART" 2>/dev/null); rc=$?
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | head -n 1 | grep -q '^Прочитай HANDOFF .*2026-10-09-x\.md' && ! printf '%s' "$out" | grep -q 'hookSpecificOutput'; then
   pass "codex: SessionStart prints plain «Прочитай HANDOFF …», no JSON"
 else
   fail "codex: SessionStart output" "rc=$rc out=$out"
 fi
-out=$(printf '{"session_id":"sess-0001-cx","source":"compact","cwd":"%s"}' "$cxss" | HOME="$cxhome" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
+out=$(printf '{"session_id":"sess-0001","source":"compact","cwd":"%s"}' "$cxss" | HOME="$cxhome" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
 printf '%s' "$out" | grep -q '"hookSpecificOutput"' && pass "SessionStart without the label -> Claude JSON as before" \
   || fail "SessionStart without the label lost the JSON" "out=$out"
 # install.sh --codex on a temp HOME: 2 of ours appended AFTER Orca, Orca intact,
@@ -1262,20 +1277,23 @@ else
 fi
 # Codex fork -> a NEW session_id (no common prefix with any HANDOFF): treated
 # as startup — the list to check, no «продолжи» on a foreign HANDOFF, the new
-# session line; Claude: fork stays silent.
+# session line; Claude Code fork (N1, 2.1.1): the same — startup-like list + its OWN session line.
 fkproj=$(mktempdir); ss_proj "$fkproj" "$EMPTY"
 printf -- '---\nstatus: active\nsession_id: other-0002\n---\n' | wfix "$fkproj/.agents/runtime/handoff/2026-10-10-z.md"
 out=$(printf '{"session_id":"zzfork99","hook_event_name":"SessionStart","source":"fork","cwd":"%s"}' "$fkproj" | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
 outs=$(printf '{"session_id":"zzfork99","hook_event_name":"SessionStart","source":"startup","cwd":"%s"}' "$fkproj" | HOME="$cxhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
-out2=$(printf '{"session_id":"zzfork99","source":"fork","cwd":"%s"}' "$fkproj" | HOME="$cxhome" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
+out2=$(printf '{"session_id":"zzfork99","source":"fork","cwd":"%s"}' "$fkproj" | HOME="$cxhome" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])' 2>/dev/null)
+out2s=$(printf '{"session_id":"zzfork99","source":"startup","cwd":"%s"}' "$fkproj" | HOME="$cxhome" "$BASH_BIN" "$SESSIONSTART" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])' 2>/dev/null)
 if [ -n "$out" ] && [ "$out" = "$outs" ] && printf '%s' "$out" | head -n 1 | grep -q '^Активный HANDOFF ' \
-   && ! printf '%s' "$out" | grep -q 'продолжи' && printf '%s' "$out" | grep -q '^Сессия: zzfork99' && [ -z "$out2" ]; then
-  pass "codex: SessionStart fork (new id, two foreign HANDOFFs) -> same as startup, no «продолжи», new session line; without the label fork stays silent"
+   && ! printf '%s' "$out" | grep -q 'продолжи' && printf '%s' "$out" | grep -q '^Сессия: zzfork99' \
+   && [ -n "$out2" ] && [ "$out2" = "$out2s" ] && ! printf '%s' "$out2" | grep -q 'продолжи' && printf '%s' "$out2" | grep -q '^Сессия: zzfork99'; then
+  pass "fork (codex and Claude Code, N1): same as startup, no «продолжи», the fork's own session line"
 else
   fail "codex: fork" "codex=$out startup=$outs claude=$out2"
 fi
-# Codex rollout: the human's reply reaches the snapshot; Codex's own injected
-# user-role parts (AGENTS.md text, <environment_context>) do not.
+# Codex rollout: the human's reply is COUNTED, never copied (2.1.1, Codex R06);
+# Codex's own injected user-role parts (AGENTS.md text, <environment_context>)
+# are not counted.
 rproj=$(mktempdir); mkdir -p "$rproj/.agents"; rtr="$rproj/rollout.jsonl"
 {
   printf '%s\n' '{"type":"session_meta","payload":{"id":"cx-r","cwd":"/tmp"}}'
@@ -1284,15 +1302,15 @@ rproj=$(mktempdir); mkdir -p "$rproj/.agents"; rtr="$rproj/rollout.jsonl"
   printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ASSISTANT-TEXT"}]}}'
 } > "$rtr"
 snap=$(HOME="$cxhome" "$BASH_BIN" "$AUTOCKPT" --session cx-r --cwd "$rproj" --transcript "$rtr" --reason test 2>/dev/null)
-if [ -n "$snap" ] && grep -q 'HUMAN-REPLY-7Q' "$snap" && ! grep -qE 'INJECTED-|ASSISTANT-TEXT' "$snap"; then
-  pass "codex rollout: the human reply is in the snapshot, injected parts and assistant text are not"
+if [ -n "$snap" ] && grep -qF 'реплик человека в хвосте транскрипта: 1 ' "$snap" && ! grep -qE 'HUMAN-REPLY-7Q|INJECTED-|ASSISTANT-TEXT' "$snap"; then
+  pass "codex rollout: one human reply counted, no text of it, injected parts and assistant text not copied"
 else
   fail "codex rollout replies" "snap=$snap $(grep -A3 -i 'репли' "$snap" 2>/dev/null | head -5)"
 fi
-# Claude transcript still parsed (no regression of the old branch).
+# Claude transcript still parsed (counted), its text not copied.
 ctr="$rproj/claude.jsonl"; printf '%s\n' '{"type":"user","message":{"role":"user","content":"CLAUDE-REPLY-3K"}}' > "$ctr"
 snap=$(HOME="$cxhome" "$BASH_BIN" "$AUTOCKPT" --session cl-r --cwd "$rproj" --transcript "$ctr" --reason test 2>/dev/null)
-[ -n "$snap" ] && grep -q 'CLAUDE-REPLY-3K' "$snap" && pass "Claude transcript: reply still in the snapshot" || fail "Claude transcript reply lost" "snap=$snap"
+[ -n "$snap" ] && grep -qF 'реплик человека в хвосте транскрипта: 1 ' "$snap" && ! grep -q 'CLAUDE-REPLY-3K' "$snap" && pass "Claude transcript: reply counted, text not copied" || fail "Claude transcript reply count" "snap=$snap"
 # install.sh --codex: two runs in one second keep two backups (the first = the
 # original), the file mode is kept, a failed final mv -> rc != 0 and no trust step.
 khome=$(mktempdir); mkdir -p "$khome/.codex"
@@ -1441,5 +1459,286 @@ else
   fail "--uninstall (Claude Code)" "rc=$urc file=$(cat "$uset")"
 fi
 CLAUDE_SETTINGS_PATH="$uhome/none.json" HOME="$uhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" --uninstall >/dev/null 2>&1 && pass "--uninstall with no settings file: rc 0" || fail "--uninstall, no file: rc != 0"
+
+# QA 27.10 (yellow-1): two installs in the same second must not overwrite the
+# first backup (it is the only copy of the user's original settings.json).
+# `date` is pinned by a PATH shim so "the same second" is certain, not luck.
+bkhome=$(mktempdir); mkdir -p "$bkhome/bin"
+printf '#!/bin/sh\necho 20260101-000000\n' > "$bkhome/bin/date"; chmod +x "$bkhome/bin/date"
+bkset="$bkhome/s.json"; printf '%s\n' '{"statusLine":{"type":"command","command":"npx ccusage statusline"}}' > "$bkset"
+for _i in 1 2 3; do
+  PATH="$bkhome/bin:$PATH" CLAUDE_SETTINGS_PATH="$bkset" HOME="$bkhome" "$BASH_BIN" "$HOOKS_DIR/install.sh" --force >/dev/null 2>&1 || true
+done
+bk_orig=$(grep -L 'sessionstart.sh' "$bkhome"/s.json.bak-* 2>/dev/null | wc -l | tr -d ' ')
+bk_n=$(ls "$bkhome"/s.json.bak-* 2>/dev/null | wc -l | tr -d ' ')
+if [ "$bk_orig" -ge 1 ] && [ "$bk_n" -ge 3 ] && grep -lq 'npx ccusage statusline' "$bkhome"/s.json.bak-*; then
+  pass "install.sh x3 in one second: the original settings.json survives in a backup ($bk_n backups)"
+else
+  fail "install.sh x3 in one second: original backup lost" "orig=$bk_orig backups=$bk_n"
+fi
+
+
+# ===========================================================================
+group "2.1.1 Codex review: R01 owner-only continue, R02 full session_id, R04 fallback freshness, R06 snapshot privacy"
+# ===========================================================================
+# mode_of PATH -> octal permission bits (python3: no BSD/GNU stat split).
+mode_of() { python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$1" 2>/dev/null; }
+# hfile DIR NAME SESSION_ID [BODY] — an active HANDOFF in DIR with a running registry row.
+hfile() {
+  mkdir -p "$1/.agents/runtime/handoff"; touch "$1/AGENTS.md"
+  printf -- '---\nstatus: active\nsession_id: %s\n---\n| Задание | Субагент | Статус |\n|---|---|---|\n| J | %s | запущен |\n' "$3" "${4:-job-$2}" | wfix "$1/.agents/runtime/handoff/$2.md"
+}
+SA=01a164b4-0000-7000-8000-000000000001
+SB=01a164b4-ffff-7000-8000-000000000002
+rhome=$(mktempdir)
+# R01: only a foreign HANDOFF -> no continue order and no foreign jobs, on compact and resume.
+rp=$(mktempdir); hfile "$rp" theirs "$SB" job-theirs
+for src in compact resume; do
+  o=$(ss_out "$rhome" "$rp" "$src" "zzzzzzzz-0000-7000-8000-000000000009")
+  if printf '%s' "$o" | head -n 1 | grep -q '^Своего HANDOFF у этой сессии нет' && ! printf '%s' "$o" | grep -qE 'и продолжи|ждёшь|job-theirs'; then
+    pass "R01 $src: only a foreign HANDOFF -> reference, no «продолжи», no foreign jobs"
+  else
+    fail "R01 $src: foreign HANDOFF continued" "o=$o"
+  fi
+done
+# R01 control: the owner gets the continue order and its own jobs.
+o=$(ss_out "$rhome" "$rp" compact "$SB")
+if printf '%s' "$o" | head -n 1 | grep -q '^Прочитай HANDOFF .*theirs\.md и продолжи.*Ты ждёшь: .*job-theirs'; then
+  pass "R01 control: own HANDOFF -> «Прочитай … и продолжи» + own wait list"
+else
+  fail "R01 control: own HANDOFF not restored" "o=$o"
+fi
+# R02: two full ids sharing the first 8 characters do not take each other's file.
+o=$(ss_out "$rhome" "$rp" compact "$SA")
+if printf '%s' "$o" | head -n 1 | grep -q '^Своего HANDOFF у этой сессии нет' && ! printf '%s' "$o" | grep -q 'job-theirs'; then
+  pass "R02: $SA does not take the HANDOFF of $SB (same first 8 characters)"
+else
+  fail "R02: 8-character prefix taken as own" "o=$o"
+fi
+# R02: two HANDOFFs, one per full id — each session picks exactly its own.
+rp2=$(mktempdir); hfile "$rp2" mine-a "$SA" job-a; hfile "$rp2" mine-b "$SB" job-b
+oa=$(ss_out "$rhome" "$rp2" compact "$SA" | head -n 1); ob=$(ss_out "$rhome" "$rp2" compact "$SB" | head -n 1)
+if printf '%s' "$oa" | grep -q 'mine-a\.md и продолжи.*job-a' && ! printf '%s' "$oa" | grep -q 'job-b' \
+   && printf '%s' "$ob" | grep -q 'mine-b\.md и продолжи.*job-b' && ! printf '%s' "$ob" | grep -q 'job-a'; then
+  pass "R02: two sessions with the same 8-char prefix each restore only their own HANDOFF"
+else
+  fail "R02: sessions with a shared prefix mixed up" "a=$oa b=$ob"
+fi
+# R02: a longer, non-full value that merely starts the session id is not ours either (only exact match or a legacy 8).
+rp5=$(mktempdir); hfile "$rp5" partial "${SA:0:13}" job-partial
+o=$(ss_out "$rhome" "$rp5" compact "$SA")
+if printf '%s' "$o" | head -n 1 | grep -q '^Своего HANDOFF у этой сессии нет' && ! printf '%s' "$o" | grep -q 'job-partial'; then
+  pass "R02: session_id '${SA:0:13}' (prefix longer than 8, not the full id) is not own"
+else
+  fail "R02: partial prefix taken as own" "o=$o"
+fi
+# Compatibility (criterion 3): a 2.1.0 HANDOFF with an 8-character session_id is still restored by its session.
+rp3=$(mktempdir); hfile "$rp3" legacy "${SA:0:8}" job-legacy
+o=$(ss_out "$rhome" "$rp3" compact "$SA" | head -n 1)
+if printf '%s' "$o" | grep -q '^Прочитай HANDOFF .*legacy\.md и продолжи.*job-legacy'; then
+  pass "compat: 8-character session_id from 2.1.0 -> restored by the session whose id starts with it"
+else
+  fail "compat: legacy 8-character HANDOFF not restored" "o=$o"
+fi
+# ... but not when another active HANDOFF shares that prefix (ambiguous -> foreign).
+hfile "$rp3" other "$SB" job-other
+# The legacy file must be the newest one (line 1): equal mtimes sort differently on BSD and GNU.
+touch -t "$(stamp_days_ago 1)" "$rp3/.agents/runtime/handoff/other.md"
+o=$(ss_out "$rhome" "$rp3" compact "$SA")
+if ref_label_ok "$(printf '%s' "$o" | head -n 1)" 'владелец не подтверждён' && printf '%s' "$o" | head -n 1 | grep -q '^Своего HANDOFF у этой сессии нет' && ! printf '%s' "$o" | grep -qE 'job-legacy|job-other|и продолжи'; then
+  pass "compat: legacy 8-character id is ambiguous next to another HANDOFF with the same prefix -> reference only"
+else
+  fail "compat: ambiguous legacy id taken as own" "o=$o"
+fi
+rp4=$(mktempdir); hfile "$rp4" l1 "${SA:0:8}" job-l1; hfile "$rp4" l2 "${SA:0:8}" job-l2
+o=$(ss_out "$rhome" "$rp4" resume "$SA")
+if printf '%s' "$o" | head -n 1 | grep -q '^Своего HANDOFF у этой сессии нет' && ! printf '%s' "$o" | grep -qE 'job-l1|job-l2'; then
+  pass "compat: two legacy HANDOFFs with the same 8 characters -> neither is own"
+else
+  fail "compat: duplicate legacy ids" "o=$o"
+fi
+# R05: a pointer to THIS session's mechanical snapshot when it has no HANDOFF of its own
+# (compact/resume); ownership by the exact file name, no prefixes.
+SNAPD=$(date +%Y-%m-%d)
+r5h=$(mktempdir); r5p=$(mktempdir); hfile "$r5p" theirs5 "$SB" job5
+printf '# snap\n' | wfix "$r5p/.agents/runtime/handoff/$SNAPD-auto-$SA.md"
+o=$(ss_out "$r5h" "$r5p" compact "$SA")
+if printf '%s' "$o" | grep -qF "Механический снимок этой сессии перед сжатием: $r5p/.agents/runtime/handoff/$SNAPD-auto-$SA.md — это не HANDOFF: сверь с git и пакетами." \
+   && ! printf '%s' "$o" | grep -q 'и продолжи'; then
+  pass "R05: own snapshot in the project -> pointer line (no own HANDOFF), no «продолжи»"
+else
+  fail "R05: own project snapshot not pointed at" "o=$o"
+fi
+r5h2=$(mktempdir); r5p2=$(mktempdir); mkdir -p "$r5h2/.claude/context-state/handoff"
+printf '# snap\n' | wfix "$r5h2/.claude/context-state/handoff/$SNAPD-auto-$SA.md"
+o=$(ss_out "$r5h2" "$r5p2" resume "$SA")
+if printf '%s' "$o" | grep -qF "Механический снимок этой сессии перед сжатием: $r5h2/.claude/context-state/handoff/$SNAPD-auto-$SA.md"; then
+  pass "R05: own snapshot in the emergency directory (project without a HANDOFF dir) -> pointer line"
+else
+  fail "R05: emergency snapshot not pointed at" "o=$o"
+fi
+r5p3=$(mktempdir); mkdir -p "$r5p3/.agents/runtime/handoff"; touch "$r5p3/AGENTS.md"
+printf '# snap\n' | wfix "$r5p3/.agents/runtime/handoff/$SNAPD-auto-$SB.md"
+printf '# snap\n' | wfix "$r5p3/.agents/runtime/handoff/$SNAPD-auto-${SA:0:8}.md"
+o=$(ss_out "$(mktempdir)" "$r5p3" compact "$SA")
+if ! printf '%s' "$o" | grep -q 'Механический снимок'; then
+  pass "R05: foreign snapshots (other full id with the same 8-char prefix, bare 8-char name) are not pointed at"
+else
+  fail "R05: foreign snapshot pointed at" "o=$o"
+fi
+r5p4=$(mktempdir); hfile "$r5p4" mine5 "$SA" jobm5
+printf '# snap\n' | wfix "$r5p4/.agents/runtime/handoff/$SNAPD-auto-$SA.md"
+o=$(ss_out "$(mktempdir)" "$r5p4" compact "$SA")
+if printf '%s' "$o" | head -n 1 | grep -q 'mine5\.md и продолжи' && ! printf '%s' "$o" | grep -q 'Механический снимок'; then
+  pass "R05: with its own HANDOFF the session gets no snapshot pointer"
+else
+  fail "R05: pointer printed next to an own HANDOFF" "o=$o"
+fi
+# Two active HANDOFFs with the same full session_id: both named, «продолжи» only for the newest.
+r2d=$(mktempdir); hfile "$r2d" older2 "$SA" job-o; touch -t "$(stamp_days_ago 1)" "$r2d/.agents/runtime/handoff/older2.md"; hfile "$r2d" newer2 "$SA" job-n
+o=$(ss_out "$rhome" "$r2d" compact "$SA")
+if printf '%s' "$o" | head -n 1 | grep -q 'newer2\.md и продолжи' \
+   && printf '%s' "$o" | grep -qF "Два активных HANDOFF этой сессии: $r2d/.agents/runtime/handoff/newer2.md (продолжи его) и $r2d/.agents/runtime/handoff/older2.md — закрой или слей." \
+   && [ "$(printf '%s' "$o" | grep -c 'и продолжи')" = 1 ]; then
+  pass "two own HANDOFFs (same full id): «продолжи» only for the newest, both named «закрой или слей»"
+else
+  fail "two own HANDOFFs silently reduced to one" "o=$o"
+fi
+# N2: under PF_HOOK_PLATFORM=codex a single legacy 8-character value is never own
+# (Codex ids are UUIDv7: the first 8 characters are a ~65 s timestamp).
+r2c=$(mktempdir); hfile "$r2c" cxlegacy "${SA:0:8}" job-cx
+o=$(printf '{"session_id":"%s","hook_event_name":"SessionStart","source":"compact","cwd":"%s"}' "$SA" "$r2c" | HOME="$rhome" PF_HOOK_PLATFORM=codex "$BASH_BIN" "$SESSIONSTART" 2>/dev/null)
+if ref_label_ok "$(printf '%s' "$o" | head -n 1)" 'владелец не подтверждён' && printf '%s' "$o" | head -n 1 | grep -q '^Своего HANDOFF у этой сессии нет' && ! printf '%s' "$o" | grep -qE 'и продолжи|job-cx'; then
+  pass "N2 codex: a single legacy 8-character session_id is not own (reference, «владелец не подтверждён»)"
+else
+  fail "N2 codex: legacy 8-character value taken as own" "o=$o"
+fi
+# R04: no status-line state, the transcript grows 41 -> 61 -> 80 % within seconds:
+# every crossing is announced (the guard's own record is not a fresh measurement),
+# and 81 % repeats nothing.
+r4home=$(mktempdir); r4proj=$(mktempdir); mkdir -p "$r4proj/.agents"
+r4z=""
+for p in 41 61 80 81; do
+  mk_t1m "$r4home/r4.jsonl" $(( p * 10000 ))
+  r4z="$r4z $(zone_of "$(run_guard "$r4home" "$r4proj" r04sess "$r4home/r4.jsonl")")"
+done
+if [ "$r4z" = " 1 2 3 0" ] && [ "$(state_field "$r4home/.claude/context-state/r04sess.json" pct)" = 80 ]; then
+  pass "R04: fallback 41 -> 61 -> 80 % in seconds -> zones 1, 2, 3; 81 % repeats nothing; state follows (80)"
+else
+  fail "R04: fallback reading frozen" "zones=$r4z state=$(cat "$r4home/.claude/context-state/r04sess.json" 2>/dev/null)"
+fi
+# R04: a jump over several thresholds after a fallback record (41 -> 90) gives the top zone.
+r4h2=$(mktempdir)
+mk_t1m "$r4h2/j.jsonl" 410000; run_guard "$r4h2" "$r4proj" r04jump "$r4h2/j.jsonl" >/dev/null
+mk_t1m "$r4h2/j.jsonl" 900000; z=$(zone_of "$(run_guard "$r4h2" "$r4proj" r04jump "$r4h2/j.jsonl")")
+[ "$z" = 3 ] && pass "R04: 41 -> 90 % right after a fallback record -> zone 3" || fail "R04: jump after fallback missed" "zone=$z"
+# R04 (Codex review of T-200, P2): the transcript has no usage for a moment right
+# after the guard's own reading — the reading is kept, not replaced by 0 %
+# (that would reset the announced threshold and repeat it later).
+r4h4=$(mktempdir)
+mk_t1m "$r4h4/g.jsonl" 410000; run_guard "$r4h4" "$r4proj" r04gap "$r4h4/g.jsonl" >/dev/null
+gap_out=$(run_guard "$r4h4" "$r4proj" r04gap "$r4h4/missing.jsonl")
+gap_ann=$(state_field "$r4h4/.claude/context-state/r04gap.json" announced); gap_pct=$(state_field "$r4h4/.claude/context-state/r04gap.json" pct)
+mk_t1m "$r4h4/g.jsonl" 450000; again=$(zone_of "$(run_guard "$r4h4" "$r4proj" r04gap "$r4h4/g.jsonl")")
+if [ -z "$gap_out" ] && [ "$gap_ann" = 40 ] && [ "$gap_pct" = 41 ] && [ "$again" = 0 ]; then
+  pass "R04: transcript briefly without usage after an own reading -> reading kept (41 %, announced 40), no repeat at 45 %"
+else
+  fail "R04: missing transcript reset the reading" "out=$gap_out ann=$gap_ann pct=$gap_pct again=$again"
+fi
+# R04 (gate 💭-1): the kept own reading is rewritten when the thresholds change
+# within 300 s (41 % crosses a new t2 = 41) — it must keep its mark, or the next
+# call takes it for the status line's and 80 % in the transcript goes unannounced.
+r4h5=$(mktempdir)
+mk_t1m "$r4h5/k.jsonl" 410000; run_guard "$r4h5" "$r4proj" r04keep "$r4h5/k.jsonl" >/dev/null
+printf '{"session_id":"r04keep","hook_event_name":"UserPromptSubmit","transcript_path":"%s","cwd":"%s"}' "$r4h5/missing.jsonl" "$r4proj" \
+  | HOME="$r4h5" CLAUDE_SETTINGS_PATH=/nonexistent-guard-cases-settings.json CONTEXT_GUARD_THRESHOLDS="30 41 70" "$BASH_BIN" "$GUARD" >/dev/null 2>&1
+k_ann=$(state_field "$r4h5/.claude/context-state/r04keep.json" announced); k_src=$(state_field "$r4h5/.claude/context-state/r04keep.json" usage_src)
+mk_t1m "$r4h5/k.jsonl" 800000; z=$(zone_of "$(run_guard "$r4h5" "$r4proj" r04keep "$r4h5/k.jsonl")")
+if [ "$k_ann" = 41 ] && [ "$k_src" = '"transcript"' ] && [ "$z" = 3 ]; then
+  pass "R04: kept own reading rewritten after a threshold change keeps usage_src; 80 % next is announced (zone 3)"
+else
+  fail "R04: kept own reading lost its mark" "announced=$k_ann usage_src=$k_src zone=$z"
+fi
+# R04 control: a fresh status-line state (no usage_src) is still the measurement — the transcript is not re-read.
+r4h3=$(mktempdir)
+seed_state "$r4h3" r04sl '{"pct": 30, "window": 1000000, "input_tokens": 300000, "updated": @NOW@, "announced": 0, "state_version": 2}'
+mk_t1m "$r4h3/s.jsonl" 800000; z=$(zone_of "$(run_guard "$r4h3" "$r4proj" r04sl "$r4h3/s.jsonl")")
+[ "$z" = 0 ] && pass "R04 control: fresh status-line state (30 %) wins over the transcript (80 %)" || fail "R04 control: status-line state ignored" "zone=$z"
+# R06 (through precompact.sh, the consumer): no raw human text, 0600 / 0700,
+# git-ignored for real with an insufficient existing .gitignore; both paths.
+if command -v git >/dev/null 2>&1; then
+  SECRET=SYNTHETIC_PRIVATE_NOTE_DO_NOT_PUBLISH
+  r6tr="$(mktempdir)/t.jsonl"; printf '{"type":"user","message":{"role":"user","content":"%s и ещё текст"}}\n' "$SECRET" > "$r6tr"
+  r6p=$(mktempdir); mkdir -p "$r6p/.agents/runtime/handoff"; git -C "$r6p" init -q || fail "R06: git init failed in $r6p"
+  printf '*.tmp\n' > "$r6p/.agents/runtime/handoff/.gitignore"
+  r6h=$(mktempdir)
+  ( umask 022; printf '{"session_id":"r06sess","trigger":"manual","cwd":"%s","transcript_path":"%s"}' "$r6p" "$r6tr" | HOME="$r6h" "$BASH_BIN" "$PRECOMPACT" >/dev/null 2>&1 )
+  r6s=$(ls "$r6p/.agents/runtime/handoff/"*-auto-r06sess.md 2>/dev/null | head -1)
+  git -C "$r6p" add -A 2>/dev/null || fail "R06: git add -A failed in $r6p"; r6staged=$(git -C "$r6p" diff --cached --name-only)
+  if [ -n "$r6s" ] && ! grep -q "$SECRET" "$r6s" && grep -qF 'реплик человека в хвосте транскрипта: 1 ' "$r6s"; then
+    pass "R06 project: synthetic private text not copied (count and transcript pointer only)"
+  else
+    fail "R06 project: raw human text in the snapshot" "snap=$r6s"
+  fi
+  if [ -n "$r6s" ] && [ "$(mode_of "$r6s")" = 600 ] && [ "$(mode_of "$(dirname "$r6s")")" = 700 ]; then
+    pass "R06 project: snapshot 0600, directory 0700 (umask 022)"
+  else
+    fail "R06 project: permissions" "file=$(mode_of "$r6s") dir=$(mode_of "$(dirname "$r6s")")"
+  fi
+  # Positive control: git add -A really ran — the user's own .gitignore is staged.
+  if [ -n "$r6s" ] && printf '%s\n' "$r6staged" | grep -qx '.agents/runtime/handoff/.gitignore' \
+     && ! printf '%s\n' "$r6staged" | grep -q 'auto-r06sess' && [ "$(cat "$r6p/.agents/runtime/handoff/.gitignore")" = '*.tmp' ]; then
+    pass "R06 project: existing .gitignore '*.tmp' kept as is and staged, git add -A does not stage the snapshot"
+  else
+    fail "R06 project: snapshot staged by git add -A" "staged=$r6staged"
+  fi
+  # A user rule that un-ignores the snapshot: not written there — the emergency path takes it.
+  r6n=$(mktempdir); mkdir -p "$r6n/.agents/runtime/handoff"; git -C "$r6n" init -q
+  printf '!*.md\n' > "$r6n/.agents/runtime/handoff/.gitignore"; r6nh=$(mktempdir)
+  printf '{"session_id":"r06neg","trigger":"manual","cwd":"%s","transcript_path":""}' "$r6n" | HOME="$r6nh" "$BASH_BIN" "$PRECOMPACT" >/dev/null 2>&1; r6rc=$?
+  if [ "$r6rc" = 0 ] && ! ls "$r6n/.agents/runtime/handoff/"*-auto-* >/dev/null 2>&1 && ls "$r6nh/.claude/context-state/handoff/"*-auto-r06neg.md >/dev/null 2>&1; then
+    pass "R06: a snapshot the project's rules would not ignore goes to the emergency path instead"
+  else
+    fail "R06: un-ignorable project path still written" "rc=$r6rc proj=$(ls "$r6n/.agents/runtime/handoff") home=$(ls "$r6nh/.claude/context-state/handoff" 2>&1)"
+  fi
+  # Emergency path inside a git work tree (HOME as a dotfiles repo): ignored, 0600, no raw text.
+  r6eh=$(mktempdir); git -C "$r6eh" init -q || fail "R06: git init failed in $r6eh"
+  ( umask 022; printf '{"session_id":"r06emg","trigger":"auto","cwd":"%s","transcript_path":"%s"}' "$(mktempdir)" "$r6tr" | HOME="$r6eh" "$BASH_BIN" "$PRECOMPACT" >/dev/null 2>&1 )
+  r6es=$(ls "$r6eh/.claude/context-state/handoff/"*-auto-r06emg.md 2>/dev/null | head -1)
+  git -C "$r6eh" add -A 2>/dev/null || fail "R06: git add -A failed in $r6eh"
+  # Positive control: compacts.log (not a snapshot) is staged — git add -A really ran.
+  if [ -n "$r6es" ] && git -C "$r6eh" diff --cached --name-only | grep -q 'compacts\.log$' \
+     && ! git -C "$r6eh" diff --cached --name-only | grep -q 'auto-r06emg' && [ "$(mode_of "$r6es")" = 600 ] \
+     && [ "$(mode_of "$(dirname "$r6es")")" = 700 ] && ! grep -q "$SECRET" "$r6es"; then
+    pass "R06 emergency path in a git work tree: not staged by git add -A, 0600 / 0700, no raw text"
+  else
+    fail "R06 emergency path" "snap=$r6es staged=$(git -C "$r6eh" diff --cached --name-only | tr '\n' ' ')"
+  fi
+  # Re-gate 🟡-2: .git/info/exclude without a final newline — the user's last
+  # rule must keep working after the hook appends its own lines.
+  r6x=$(mktempdir); mkdir -p "$r6x/.agents/runtime/handoff"; git -C "$r6x" init -q || fail "R06x: git init failed in $r6x"
+  printf '*.tmp\n' > "$r6x/.agents/runtime/handoff/.gitignore"
+  printf 'secret.env' > "$r6x/.git/info/exclude"; : > "$r6x/.agents/runtime/handoff/secret.env"
+  printf '{"session_id":"r06x","trigger":"manual","cwd":"%s","transcript_path":""}' "$r6x" | HOME="$(mktempdir)" "$BASH_BIN" "$PRECOMPACT" >/dev/null 2>&1
+  git -C "$r6x" add -A 2>/dev/null || fail "R06x: git add -A failed in $r6x"
+  if ls "$r6x/.agents/runtime/handoff/"*-auto-r06x.md >/dev/null 2>&1 \
+     && git -C "$r6x" diff --cached --name-only | grep -q 'handoff/\.gitignore' \
+     && ! git -C "$r6x" diff --cached --name-only | grep -q 'secret\.env' \
+     && grep -qx 'secret.env' "$r6x/.git/info/exclude"; then
+    pass "R06: info/exclude without a final newline — the user's earlier rule still ignores its file (own line kept)"
+  else
+    fail "R06: user's last exclude rule glued to the hook's comment" "exclude=$(tr '\n' '|' < "$r6x/.git/info/exclude") staged=$(git -C "$r6x" diff --cached --name-only | tr '\n' ' ')"
+  fi
+  # Re-gate 💭-1: a HANDOFF directory that is a symlink — chmod 700 must not reach the target.
+  r6t=$(mktempdir); chmod 755 "$r6t"; r6l=$(mktempdir); mkdir -p "$r6l/.agents/runtime"; ln -s "$r6t" "$r6l/.agents/runtime/handoff"
+  printf '{"session_id":"r06lnk","trigger":"manual","cwd":"%s","transcript_path":""}' "$r6l" | HOME="$(mktempdir)" "$BASH_BIN" "$PRECOMPACT" >/dev/null 2>&1
+  if [ "$(mode_of "$r6t")" = 755 ]; then
+    pass "R06: HANDOFF directory symlink — the target's mode is left alone"
+  else
+    fail "R06: chmod followed the HANDOFF directory symlink" "mode=$(mode_of "$r6t")"
+  fi
+else
+  fail "R06 cases skipped: git is not installed"
+fi
 
 finish

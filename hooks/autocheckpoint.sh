@@ -82,15 +82,18 @@ handoff_block() {
   ls -t "$dir" 2>/dev/null | head -5 | sed 's/^/- /'
 }
 
-# Хвост транскрипта: последние реплики человека — самое дорогое, что теряется
-# при сжатии. Ограничены 400 КБ хвоста и 5 репликами, чтобы уложиться в бюджет
-# хука (таймаут 10 с в settings.json).
+# Реплики человека в снимок НЕ копируются (ревью Codex R06): дословный текст
+# мог унести в файл всё, что человек вставил в чат, а снимок пишется без
+# участия агента. Остаются факты и указатель: сколько реплик в хвосте
+# транскрипта (400 КБ) и где транскрипт лежит — при восстановлении агент
+# читает их там. Codex (T-172): реплика человека — response_item с role user,
+# служебные вставки Codex («<…>», текст AGENTS.md) не считаются.
 prompts_block() {
   [ -n "$TRANSCRIPT" ] && [ -r "$TRANSCRIPT" ] || { echo "(транскрипт недоступен)"; return 0; }
-  command -v python3 >/dev/null 2>&1 || { echo "(python3 недоступен — реплики не извлечены)"; return 0; }
+  command -v python3 >/dev/null 2>&1 || { echo "- текст не копируется; транскрипт: $TRANSCRIPT"; return 0; }
   tail -c 400000 -- "$TRANSCRIPT" 2>/dev/null | python3 -c '
 import json, sys
-out = []
+n = 0
 for line in sys.stdin:
     line = line.strip()
     if not line.startswith("{"):
@@ -101,33 +104,24 @@ for line in sys.stdin:
         continue
     txt = ""
     if d.get("type") == "user":
-        m = d.get("message") or {}
-        c = m.get("content")
+        c = (d.get("message") or {}).get("content")
         if isinstance(c, str):
             txt = c
         elif isinstance(c, list):
             txt = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
     elif d.get("type") == "response_item":
-        # Codex rollout (T-172): a user turn is response_item with
-        # payload.role == "user", parts of type input_text. Codex also injects
-        # user-role parts of its own (<environment_context>, the AGENTS.md
-        # text) — those are not the human and are skipped.
         pl = d.get("payload") or {}
         if not isinstance(pl, dict) or pl.get("role") != "user":
             continue
         parts = [p.get("text", "") for p in (pl.get("content") or [])
                  if isinstance(p, dict) and p.get("type") == "input_text"]
         txt = " ".join(t for t in parts if not t.lstrip().startswith(("<", "# AGENTS.md instructions")))
-    else:
-        continue
-    txt = " ".join(txt.split())
+    txt = txt.strip()
     if txt and not txt.startswith("<"):
-        out.append(txt[:300])
-for t in out[-5:]:
-    print("- " + t)
-if not out:
-    print("(реплик не найдено)")
-' 2>/dev/null || echo "(разбор транскрипта не удался)"
+        n += 1
+print("- реплик человека в хвосте транскрипта: %d (текст в снимок не копируется)" % n)
+' 2>/dev/null || echo "- разбор транскрипта не удался (текст в снимок не копируется)"
+  echo "- транскрипт: $TRANSCRIPT"
 }
 
 window_block() {
@@ -142,20 +136,62 @@ window_block() {
 # --- запись ----------------------------------------------------------------
 # I-037: перед КАЖДОЙ записью проверяем, что цель не симлинк (дважды за сутки
 # запись уходила по симлинку в чужой файл).
+# ensure_ignored BASE TARGET — снимок реально исключён из Git (R06): каталог
+# не в рабочем дереве Git — ок; в дереве — `git check-ignore`. Не исключён
+# (например, в каталоге уже лежит чужой .gitignore с `*.tmp`) — дописать
+# узкие правила в локальный info/exclude репозитория: пользовательские
+# .gitignore не трогаем, в коммит ничего не уходит. Не помогло (правило-
+# исключение `!` у пользователя, info/exclude не записать) — rc 1, писать
+# сюда нельзя.
+ensure_ignored() {
+  local base="$1" target="$2" excl prefix esc
+  command -v git >/dev/null 2>&1 || return 0
+  [ "$(git -C "$base" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || return 0
+  ignored_both() {
+    git -C "$base" check-ignore -q -- "$target" 2>/dev/null \
+      && git -C "$base" check-ignore -q -- "$base/.tmp.autockpt.probe" 2>/dev/null
+  }
+  ignored_both && return 0
+  excl=$(git -C "$base" rev-parse --git-path info/exclude 2>/dev/null) || return 1
+  case "$excl" in /*) : ;; *) excl="$base/$excl" ;; esac
+  prefix=$(git -C "$base" rev-parse --show-prefix 2>/dev/null) || return 1
+  # Спецсимволы шаблона gitignore в пути — буквально.
+  esc=$(printf '%s' "$prefix" | sed 's/[][*?\\!#]/\\&/g')
+  mkdir -p "$(dirname "$excl")" 2>/dev/null
+  [ -L "$excl" ] && return 1
+  # Правила уже дописаны прошлым вызовом, а снимок всё равно не исключён
+  # (пользовательский `!`) — второй раз не дописываем, просто отказ.
+  grep -qxF "/${esc}*-auto-*.md" "$excl" 2>/dev/null && return 1
+  # Файл без завершающего \n: иначе комментарий приклеится к последнему
+  # правилу пользователя и оно перестанет работать.
+  if [ -s "$excl" ] && [ -n "$(tail -c1 "$excl" 2>/dev/null)" ]; then
+    printf '\n' >> "$excl" 2>/dev/null || return 1
+  fi
+  printf '%s\n' "# pf-handoff: automatic session snapshots (autocheckpoint.sh)" \
+    "/${esc}*-auto-*.md" "/${esc}.tmp.autockpt.*" >> "$excl" 2>/dev/null || return 1
+  ignored_both
+}
+
 write_to() {
   local base="$1" target tmp
+  # Снимок и его каталог — только владельцу (R06): файл 0600, каталог 0700.
+  umask 077
   mkdir -p "$base" 2>/dev/null || return 1
   [ -d "$base" ] && [ -w "$base" ] || return 1
+  [ -L "$base" ] || chmod 700 "$base" 2>/dev/null   # не по симлинку на чужой каталог
   # В каталоге HANDOFF проекта нет .gitignore — кладём его, игнорирующий всё,
-  # кроме себя (QA 2.0.0, Y4): снимок хранит дословные реплики человека, и
-  # `git add -A` не должен уносить его в коммит. И в существующий каталог
-  # тоже — он есть у всех, кто работал на v1.10.0 (QA 2.0.0, N3). Симлинк на
-  # месте .gitignore не трогаем (I-037).
+  # кроме себя (QA 2.0.0, Y4): `git add -A` не должен уносить снимок в
+  # коммит. И в существующий каталог тоже — он есть у всех, кто работал на
+  # v1.10.0 (QA 2.0.0, N3). Симлинк на месте .gitignore не трогаем (I-037).
+  # Существующий .gitignore не правим — его недостаточность закрывает
+  # ensure_ignored ниже.
   if [ "${2:-}" = project ] && [ ! -e "$base/.gitignore" ] && [ ! -L "$base/.gitignore" ]; then
     printf '*\n!.gitignore\n' > "$base/.gitignore" 2>/dev/null
+    chmod 644 "$base/.gitignore" 2>/dev/null
   fi
   target="$base/$TODAY-auto-$SESSION.md"
   [ -L "$target" ] && { echo "autocheckpoint: цель — симлинк, запись отменена: $target" >&2; return 1; }
+  ensure_ignored "$base" "$target" || { echo "autocheckpoint: снимок не исключён из Git в $base — пишу в другое место" >&2; return 1; }
   tmp="$base/.tmp.autockpt.$$.$RANDOM"
   [ -L "$tmp" ] && return 1
   {
@@ -181,7 +217,7 @@ write_to() {
     echo "## Живые HANDOFF-файлы проекта"
     handoff_block
     echo
-    echo "## Последние реплики человека (до 5)"
+    echo "## Реплики человека"
     prompts_block
   } > "$tmp" 2>/dev/null
   if [ -s "$tmp" ]; then

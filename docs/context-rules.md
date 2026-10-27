@@ -29,14 +29,14 @@ The check before writing a memory line: can the human recognise this sentence as
 
 A state cheat-sheet from which any session can be resumed without loss (template — `references/handoff-template.md` of this skill; the file itself is written in Russian for the human).
 
-- Frontmatter: `status: active|closed`, `session_id`, `task` (ticket id, `T-###` for the owner, or «—»), `updated`.
+- Frontmatter: `status: active|closed`, `session_id` (the full value from the start hook's `Сессия:` line, never shortened), `task` (ticket id, `T-###` for the owner, or «—»), `updated`.
 - Sections: Цель / Состояние (сделано и чем доказано) / Следующий шаг / Блокеры и вопросы / Ключевые файлы и решения / Не делать (отменённые направления).
 - Always rewritten whole, ≤120 lines. A decision changed — update immediately; a cancelled direction — one line in «Не делать».
 - One task = one file. The task changed — close the old file (`status: closed`; `pf-resume <slug>` reopens it later) and start a new one: someone else's state is not dragged into a fresh session.
 
 ## Multi-agent work and subagent swarms
 
-- The HANDOFF is written by the task owner (ticket owner); other agents only read.
+- The HANDOFF is written by the session that owns the shared state — the orchestrator, or the only agent of the session (a standalone executor with no orchestrator included); everyone else only reads, packet executors under an orchestrator too (their progress goes into the packet «Результат»). One rule — «Who writes» in the pf-handoff skill.
 - Subagents get file-based output: the FULL result goes to a file/ticket (nothing is lost — vital for focus groups and research), the parent chat gets a short summary, not a wall of text (the orchestrator's window is the most expensive resource).
 - BEFORE launching a wave — a HANDOFF checkpoint with a registry «агент → задача → файл результата → статус»; each subagent prompt says explicitly: "full result to file <path>, reply with a summary ≤15 lines". Result accepted — mark it in the registry.
 - The rules are identical at any depth (grandchildren and below); a subagent running its own wave keeps the registry in its own progress file (ticket/workspace).
@@ -181,7 +181,7 @@ At milestones, when crossing thresholds, before long risky steps. Session close 
 
 Compaction is the moment state is lost, so a mechanical snapshot is taken **before every compaction** — automatic and manual `/compact` alike — and compaction does not proceed without one. Two hooks do it: `autocheckpoint.sh` writes the snapshot, `precompact.sh` (event `PreCompact`) calls it and returns exit code 2 — documented as "blocks compaction" — when nothing could be written.
 
-- **What the snapshot is.** A file `<project>/.agents/runtime/handoff/<date>-auto-<session>.md` assembled by a script from facts visible on disk: branch, uncommitted changes, last commits, open task packets, live HANDOFF files, the last human turns from the transcript, window fill. It is **not** `pf-handoff`: a script cannot tell what is proven from what is merely claimed. The meaningful checkpoint is still the agent's job — the snapshot only guarantees that compaction never happens over nothing.
+- **What the snapshot is.** A file `<project>/.agents/runtime/handoff/<date>-auto-<session>.md` assembled by a script from facts visible on disk: branch, uncommitted changes, last commits, open task packets, live HANDOFF files, the number of human turns in the transcript tail and the transcript path (their text is not copied), window fill. It is **not** `pf-handoff`: a script cannot tell what is proven from what is merely claimed. The meaningful checkpoint is still the agent's job — the snapshot only guarantees that compaction never happens over nothing.
 - **Where it lands.** The project directory first; if that is not writable (or the working directory is unknown), the emergency directory `~/.claude/context-state/handoff`. Only failing **both** blocks compaction.
 - **Subagents are skipped on purpose**: a session id starting with `agent-` writes no snapshot (a subagent has its own short window and its own task; its file would be noise in the project). That is a deliberate skip, not a failure — the gate stays open.
 - **Compaction at the same level.** The hooks do not compact anything; only the harness can. Platform compaction stands at 80% of a 1M window and 90% of a 200k one (80% is too early on the small window) and is set per model with `/autocompact` (or the flat `autoCompactWindow` in `~/.claude/settings.json`) — the value counts **tokens, not percent**: `800000` for a 1M window, `180000` for a 200k one. Unset, compaction happens at the model's limit; `doctor.sh` reports which of the two you are on.

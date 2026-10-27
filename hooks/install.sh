@@ -337,7 +337,11 @@ SS_CMD="$(wrap "$SESSIONSTART_SH")"
 PC_CMD="$(wrap "$PRECOMPACT_SH")"
 
 TS="$(date +%Y%m%d-%H%M%S)"
+# Never overwrite an earlier backup (two runs in one second would replace the
+# pre-install copy with an already-patched file): pick a free name.
 BACKUP_PATH="${SETTINGS_PATH}.bak-${TS}"
+bk_n=1
+while [ -e "$BACKUP_PATH" ]; do BACKUP_PATH="${SETTINGS_PATH}.bak-${TS}-${bk_n}"; bk_n=$((bk_n + 1)); done
 cp "$SETTINGS_PATH" "$BACKUP_PATH"
 echo "install.sh: backup created: $BACKUP_PATH"
 

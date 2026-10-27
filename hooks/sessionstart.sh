@@ -21,14 +21,25 @@ PF_SS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
 # динамической области видимости bash — emit_ctx вызывается только из run(),
 # и всегда после того, как project_dir уже определён.
 emit_ctx() {
-  local ctx="$1" sid8
+  local ctx="$1" sid_line
   # Строка сессии (QA pf-workflow 2.0.0, Ж-5): агент не видит свой session_id,
-  # а HANDOFF и реестр его требуют. Первые 8 знаков, только [A-Za-z0-9_-] —
-  # это значение из входа хука, не из файла. Последней строкой.
-  sid8=$(printf '%s' "${sid:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-8)
-  if [ -n "$sid8" ]; then
+  # а HANDOFF и реестр его требуют. С 2.1.1 (ревью Codex R02) — ПОЛНЫЙ id: по
+  # первым 8 знакам две сессии неразличимы. Значение из входа хука идёт в
+  # контекст модели, поэтому печатается только целиком безопасное (знаки
+  # [A-Za-z0-9._-], не длиннее 128); урезанное или почищенное было бы чужим
+  # id — такое не печатаем вовсе. Последней строкой.
+  sid_line="${sid:-}"
+  case "$sid_line" in *[!A-Za-z0-9._-]*) sid_line="" ;; esac
+  [ "${#sid_line}" -le 128 ] || sid_line=""
+  # R05: механический снимок этой сессии — указатель, только когда своего
+  # HANDOFF нет (compact/resume; snap_line и own_ok — переменные run()).
+  if [ -n "${snap_line:-}" ] && [ "${own_ok:-0}" != 1 ]; then
     ctx="${ctx:+$ctx
-}Сессия: ${sid8} — это значение поля session_id в HANDOFF/реестре."
+}${snap_line}"
+  fi
+  if [ -n "$sid_line" ]; then
+    ctx="${ctx:+$ctx
+}Сессия: ${sid_line} — это значение поля session_id в HANDOFF/реестре."
   fi
   # Ничего собрать не удалось (ни warn, ни HANDOFF, ни id сессии) -> молчим.
   [ -n "$ctx" ] || return 0
@@ -126,40 +137,96 @@ except Exception:
   return 0
 }
 
-# Чей HANDOFF (T-165, фикс-раунды 1–2): печатает own — `session_id` во
-# frontmatter совпал с id сессии из stdin (как в wait-guard.sh: комментарий
-# после значения отбрасывается; полное совпадение или префикс файла >= 8
-# знаков); none — session_id не задан, пуст или «—» (шаблон pf-handoff по
-# умолчанию), такой HANDOFF чужим не считается; foreign — задан и не совпал.
-# Нет python3 / ошибка -> none (поведение «как до фикса»).
-handoff_owner() {
-  command -v python3 >/dev/null 2>&1 || { echo none; return 0; }
-  SS_HANDOFF="$1" SS_SID="${2:-}" python3 -c '
-import os
-res = "none"
-try:
-    with open(os.environ["SS_HANDOFF"], encoding="utf-8", errors="replace") as fh:
-        lines = [l for _, l in zip(range(200), fh)]
-    fm = []
-    if lines and lines[0].strip() == "---":
-        for l in lines[1:]:
-            if l.strip() == "---":
-                break
-            fm.append(l)
-    fid = None
-    for l in fm:
-        t = l.strip()
-        if t.startswith("session_id:"):
-            fid = t[11:].split("#", 1)[0].strip().strip("`\"\x27")
-            break
-    sid = os.environ["SS_SID"]
-    if fid and fid not in ("—", "-", "–"):
-        res = "own" if (fid == sid or (len(fid) >= 8 and sid.startswith(fid))) else "foreign"
-except Exception:
-    res = "none"
-print(res)
-' 2>/dev/null | head -n 1
+# Чей HANDOFF (T-165; договор об идентификаторе 2.1.1, ревью Codex R01/R02).
+# Вход — пути активных HANDOFF по строке (stdin), аргумент — полный id сессии.
+# Печатает «own|none|foreign<TAB>путь» на каждый файл.
+#   own     — `session_id` во frontmatter РАВЕН полному id сессии (комментарий
+#             после значения отбрасывается, как в wait-guard.sh); старое
+#             значение ровно из 8 знаков (2.1.0 и раньше) — своё, только если
+#             id сессии начинается с него И ни у одного другого активного
+#             HANDOFF session_id не начинается с тех же 8 знаков;
+#   none    — session_id не задан, пуст или «—» (шаблон без хуков): владелец
+#             не доказан — это НЕ «свой» (R01);
+#   unconfirmed — старое 8-знаковое значение совпало с началом id, но
+#             префикс неоднозначен или платформа — Codex (N2): не «свой»;
+#   foreign — всё остальное.
+# Разбор — awk, сравнение — bash: владелец определяется и без python3
+# (иначе без него свой HANDOFF стал бы справкой).
+handoff_fid() {
+  awk 'NR==1 && $0!="---"{exit} NR>1 && $0=="---"{exit}
+       NR>1 && /^[[:space:]]*session_id:/ {
+         sub(/^[[:space:]]*session_id:/, ""); sub(/#.*/, "");
+         gsub(/^[[:space:]`"\047]+|[[:space:]`"\047]+$/, ""); print; exit }' "$1" 2>/dev/null | tr -d '\r'
+}
+handoff_owners() {
+  local sid="${1:-}" p fid paths="" fids="" n who
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    fid=$(handoff_fid "$p")
+    case "$fid" in "—"|"-"|"–") fid="" ;; esac
+    paths="${paths}${p}
+"
+    fids="${fids}${fid}
+"
+  done
+  while IFS= read -r p <&3 && IFS= read -r fid <&4; do
+    [ -n "$p" ] || continue
+    if [ -z "$fid" ]; then
+      who=none
+    elif [ -n "$sid" ] && [ "$fid" = "$sid" ]; then
+      who=own
+    elif [ -n "$sid" ] && [ "${#fid}" -eq 8 ] && [ "${sid:0:8}" = "$fid" ]; then
+      # Старое 8-знаковое значение: своё, только если этот префикс у одного
+      # файла и это не Codex (N2: id Codex — UUIDv7, первые 8 знаков — время
+      # с шагом ~65 с, сессии одной минуты делят префикс). Иначе владелец не
+      # подтверждён — справка, но не «другой сессии».
+      n=$(printf '%s' "$fids" | cut -c1-8 | grep -cxF -- "$fid")
+      if [ "$n" = 1 ] && [ "${PF_HOOK_PLATFORM:-}" != codex ]; then who=own; else who=unconfirmed; fi
+    else
+      who=foreign
+    fi
+    printf '%s\t%s\n' "$who" "$p"
+  done 3<<< "$paths" 4<<< "$fids"
   return 0
+}
+
+# file_mtime PATH — время правки (BSD `stat -f %m`, GNU `stat -c %Y`; проверяем
+# результат, не код возврата — см. цикл в run()); пусто, если не прочитать.
+file_mtime() {
+  local m
+  m=$(stat -f %m "$1" 2>/dev/null) || m=""
+  case "$m" in ''|*[!0-9]*) m=$(stat -c %Y "$1" 2>/dev/null) || m="" ;; esac
+  case "$m" in ''|*[!0-9]*) m="" ;; esac
+  printf '%s' "$m"
+}
+
+# own_snapshot_line PROJECT SID — R05 (ревью Codex; второе мнение 2.1.1): строка-
+# указатель на самый свежий (не старше 7 суток) механический снимок ЭТОЙ
+# сессии — `<дата>-auto-<sid>.md` в каталоге HANDOFF проекта или в аварийном
+# ~/.claude/context-state/handoff/. Владение — точно по имени файла: тот же
+# безопасный id, что печатает emit_ctx, без префиксов и без совместимости.
+own_snapshot_line() {
+  local proj="$1" sid="$2" f m best="" best_m=0 cutoff
+  [ -n "$sid" ] || return 0
+  case "$sid" in *[!A-Za-z0-9._-]*) return 0 ;; esac
+  [ "${#sid}" -le 128 ] || return 0
+  cutoff=$(( $(date +%s) - 7*24*3600 ))
+  for f in "$proj/.agents/runtime/handoff/"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-auto-"$sid".md \
+           "$PF_EFFECTIVE_HOME/.claude/context-state/handoff/"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-auto-"$sid".md; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    m=$(file_mtime "$f"); [ -n "$m" ] || continue
+    [ "$m" -ge "$cutoff" ] || continue
+    if [ "$m" -gt "$best_m" ]; then best="$f"; best_m="$m"; fi
+  done
+  [ -n "$best" ] || return 0
+  printf 'Механический снимок этой сессии перед сжатием: %s — это не HANDOFF: сверь с git и пакетами.' "$best"
+}
+
+# owner_of PATH — own|none|foreign из готового списка $owners (run() ниже).
+owner_of() {
+  local w
+  w=$(printf '%s\n' "${owners:-}" | awk -F'\t' -v p="$1" '$2 == p {print $1; exit}')
+  printf '%s' "${w:-none}"
 }
 
 run() {
@@ -186,11 +253,12 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
   fi
   IFS=$'\x1f' read -r source cwd_in sid <<< "$row"
 
-  # Codex (T-172 fix rounds 1-2): `fork` starts a new branch with a NEW
-  # session_id, so no HANDOFF is "its own" — treated as startup (a list to
-  # check, the human decides whether to continue; never «продолжи» on someone
-  # else's HANDOFF), the new session line printed as usual. Claude: as before.
-  if [ "${PF_HOOK_PLATFORM:-}" = codex ] && [ "$source" = fork ]; then source=startup; fi
+  # `fork` (Codex T-172; Claude Code `--fork-session`, N1 of the 2.1.1 second
+  # opinion) starts a new branch with a NEW session_id, so no HANDOFF is "its
+  # own" — treated as startup on every platform (a list to check, the human
+  # decides; never «продолжи»), and the fork gets its OWN session line: else it
+  # copies the parent's id from the inherited history and takes its files.
+  if [ "$source" = fork ]; then source=startup; fi
   case "$source" in
     startup|resume|compact|clear) : ;;
     *) return 0 ;;
@@ -199,9 +267,12 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
   # Лёгкая уборка раз в сессию: state-файлы старше 14 суток никому не нужны.
   find "$PF_EFFECTIVE_HOME/.claude/context-state" -name '*.json' -mtime +14 -delete 2>/dev/null
 
-  local project_dir handoff_dir warn
+  local project_dir handoff_dir warn snap_line="" own_ok=0
   project_dir="${CLAUDE_PROJECT_DIR:-$cwd_in}"
   [ -z "$project_dir" ] && return 0
+  if [ "$source" = compact ] || [ "$source" = resume ]; then
+    snap_line=$(own_snapshot_line "$project_dir" "${sid:-}")
+  fi
 
   # Р14/I-077: сессия из чужой/пустой папки работает молча — снимки и заявки
   # уходят в глобальные папки (~/.claude/context-state/handoff/), а не в
@@ -254,24 +325,25 @@ print("\x1f".join([str(d.get("source") or ""), str(d.get("cwd") or ""), str(d.ge
     return 0
   fi
 
-  local top context_lines line task_field extra hours wait_list
+  local top context_lines line task_field extra hours wait_list owners
   top=$(printf '%s' "$listing" | sort -rn | head -n 3)
-  # compact/resume/clear: 1) свой HANDOFF по session_id; 2) иначе самый свежий
-  # без session_id (или «—») — со списком; 3) иначе самый свежий чужой — без
-  # списка (чужие субагенты — не наши). startup — как раньше.
-  local pick_f="" pick_mtime="" own_ok=1 sorted_all m2 f2 who none_f="" none_m=""
+  # Владельцы всех активных HANDOFF разом: 8-знаковое старое значение своё,
+  # только если его префикс не делит никто другой (договор 2.1.1).
+  owners=$(printf '%s' "$listing" | cut -f2- | handoff_owners "${sid:-}")
+  # compact/resume/clear: свой HANDOFF (точное совпадение session_id) — первым,
+  # с «продолжи» и списком ожидания. Своего нет — ни один файл не «твой»: без
+  # session_id (владелец не доказан) и чужие показываются только справкой, без
+  # «продолжи» и без чужих заданий (ревью Codex R01). startup — как раньше.
+  local pick_f="" pick_mtime="" m2 f2 own2_f=""
   if [ "$source" = "compact" ] || [ "$source" = "resume" ] || [ "$source" = "clear" ]; then
-    sorted_all=$(printf '%s' "$listing" | sort -rn)
     while IFS=$'\t' read -r m2 f2; do
       [ -z "$f2" ] && continue
-      who=$(handoff_owner "$f2" "${sid:-}")
-      if [ "$who" = own ]; then pick_f="$f2"; pick_mtime="$m2"; break; fi
-      if [ "$who" = none ] && [ -z "$none_f" ]; then none_f="$f2"; none_m="$m2"; fi
-    done <<< "$sorted_all"
-    if [ -z "$pick_f" ] && [ -n "$none_f" ]; then pick_f="$none_f"; pick_mtime="$none_m"; fi
-    if [ -z "$pick_f" ]; then
-      own_ok=0
-    else
+      if [ "$(owner_of "$f2")" = own ]; then
+        if [ -z "$pick_f" ]; then pick_f="$f2"; pick_mtime="$m2"; else own2_f="$f2"; break; fi
+      fi
+    done <<< "$(printf '%s' "$listing" | sort -rn)"
+    if [ -n "$pick_f" ]; then
+      own_ok=1
       top="${pick_mtime}	${pick_f}
 $(printf '%s\n' "$top" | grep -vF "	${pick_f}")"
       top=$(printf '%s' "$top" | head -n 3)
@@ -302,11 +374,23 @@ $(printf '%s\n' "$top" | grep -vF "	${pick_f}")"
       # чужого репозитория); продолжать ли — решает человек (/pf-resume).
       if [ "$source" = "startup" ]; then
         line="Активный HANDOFF ${f} — /pf-resume $(basename "$f" .md) (источник: startup, обновлён ${hours} ч назад${extra}). Продолжать ли — решает человек."
-      else
+      elif [ "$own_ok" = 1 ]; then
         line="Прочитай HANDOFF ${f} и продолжи (источник: ${source}, обновлён ${hours} ч назад${extra})."
+      else
+        # R01: своего HANDOFF у сессии нет — только справка. Не «продолжи» и
+        # не список чужих заданий: после сжатия агент не должен сменить задачу.
+        # Метка — в переменную ДО строки: `case … foreign)` внутри `$( … )` в
+        # двойных кавычках ломается в bash 3.2 (macOS): `)` образца закрывает
+        # подстановку.
+        owner_lbl='владелец не указан'
+        case "$(owner_of "$f")" in
+          foreign) owner_lbl='другой сессии' ;;
+          unconfirmed) owner_lbl='владелец не подтверждён' ;;
+        esac
+        line="Своего HANDOFF у этой сессии нет (session_id не совпал ни с одним). Для справки — активный HANDOFF ${f} (источник: ${source}, обновлён ${hours} ч назад${extra}, ${owner_lbl}): не продолжай его без решения человека."
       fi
       wait_list=""
-      [ "$own_ok" = 1 ] && wait_list=$(running_wait_list "$f")
+      if [ "$source" = startup ] || [ "$own_ok" = 1 ]; then wait_list=$(running_wait_list "$f"); fi
       if [ -n "$wait_list" ]; then
         # T-168 (фикс-раунд 1): на startup субагенты закрытой сессии не
         # вернутся, но детач-процессы (council.sh --async через nohup, PID)
@@ -314,12 +398,21 @@ $(printf '%s\n' "$top" | grep -vF "	${pick_f}")"
         # сессии — поэтому не «ждать» и не «не ждать», а «сверить».
         if [ "$source" = "startup" ]; then
           line="${line} Запущены по реестру прошлой сессии: ${wait_list}. Субагенты закрытой сессии не вернутся — сверь статусы пакетов; маркер или PID council проверь через \`council.sh --wait\` / \`kill -0\`; чужие задания не перезапускай."
-          [ "$(handoff_owner "$f" "${sid:-}")" = foreign ] && line="${line} (HANDOFF другой сессии — она может быть жива)"
+          case "$(owner_of "$f")" in
+            foreign) line="${line} (HANDOFF другой сессии — она может быть жива)" ;;
+            unconfirmed) line="${line} (владелец HANDOFF не подтверждён — другая сессия может быть жива)" ;;
+          esac
         else
           line="${line} Ты ждёшь: ${wait_list}."
         fi
       fi
       context_lines="$line"
+      # Два своих активных HANDOFF (второе мнение 2.1.1, дыра (c)): не молча —
+      # «продолжи» только по свежему, второй назвать: закрыть или слить.
+      if [ "$own_ok" = 1 ] && [ -n "$own2_f" ]; then
+        context_lines="$context_lines
+Два активных HANDOFF этой сессии: ${f} (продолжи его) и ${own2_f} — закрой или слей."
+      fi
     else
       context_lines="$context_lines
 Ещё активный HANDOFF: ${f} (обновлён ${hours} ч назад${extra})."
